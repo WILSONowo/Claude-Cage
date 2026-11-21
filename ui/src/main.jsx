@@ -2091,8 +2091,6 @@ function App() {
             <NetworkLatency
               key={`${proxy?.selected}:${proxy?.revision}:${running}:${busy}:${Boolean(connectionError)}`}
               enabled={running && !busy && !connectionError}
-              revision={proxy?.revision}
-              selected={proxy?.selected}
             />
             <span className="status-spacer" />
             <AudioControls audio={audio} />

@@ -398,8 +398,10 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
 		err                  error
 	)
 
+	var lastProgress string
 	onEvent := func(ev hostagentevents.Event) bool {
-		if ev.Status.CloudInitProgress != nil && ev.Status.CloudInitProgress.LogLine != "" {
+		if state := bootProgress(ev.Status); state != lastProgress {
+			lastProgress = state
 			select {
 			case progress <- struct{}{}:
 			default:
@@ -480,7 +482,17 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
 		return errors.New("did not receive an event with the `running` status")
 	}
 
+	if showProgress && !cloudInitCompleted {
+		return fmt.Errorf("cloud-init did not report completion (hint: see %#q)", haStderrPath)
+	}
 	return nil
+}
+
+// bootProgress identifies the boot state an event reports. Each status event
+// carries the latest cloud-init line and state, so an event that differs only
+// in port forwarding or vsock repeats the previous progress.
+func bootProgress(status hostagentevents.Status) string {
+	return fmt.Sprintf("%v|%v|%v|%q|%d|%+v", status.Running, status.Degraded, status.Exiting, status.Errors, status.SSHLocalPort, status.CloudInitProgress)
 }
 
 type watchHostAgentEventsTimeoutKey = struct{}

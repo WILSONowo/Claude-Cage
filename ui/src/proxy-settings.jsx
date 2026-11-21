@@ -21,6 +21,8 @@ import {
 } from "lucide-react";
 import { api, writeClipboard } from "./api";
 import { SafetyMessage } from "./safety-message";
+import { LocalConfigImport } from "./local-config-import";
+import { getClientContext } from "./client-context.mjs";
 import { ProxyYAMLInput } from "./proxy-yaml-input";
 import "./proxy.css";
 
@@ -235,25 +237,23 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, initializ
     setPending("delay");
     setError("");
     try {
-      // A small worker pool bounds probes without changing the selected group.
-      let index = 0;
       const timings = {};
       if (ids.length > 1) setFastest("");
-      await Promise.all(
-        Array.from({ length: Math.min(4, ids.length) }, async () => {
-          while (index < ids.length && alive.current) {
-            const id = ids[index++];
-            try {
-              const result = await api("/proxy/delay", { node_id: id });
-              if (result.delay > 0) timings[id] = result.delay;
-              if (alive.current)
-                setDelays((old) => ({ ...old, [id]: `${result.delay} ms` }));
-            } catch (error) {
-              if (alive.current) setDelays((old) => ({...old, [id]: error.message || "测速失败"}));
-            }
+      // The running proxy handles at most four nodes concurrently.
+      for (let offset = 0; offset < ids.length && alive.current; offset += 16) {
+        const chunk = ids.slice(offset, offset + 16);
+        const labels = {};
+        try {
+          const { results } = await api("/proxy/delay", { node_ids: chunk });
+          for (const result of results) {
+            if (result.delay > 0) timings[result.node_id] = result.delay;
+            labels[result.node_id] = result.error || `${result.delay} ms`;
           }
-        }),
-      );
+        } catch (error) {
+          for (const id of chunk) labels[id] = error.message || "测速失败";
+        }
+        if (alive.current) setDelays((old) => ({ ...old, ...labels }));
+      }
       // Offer the fastest node as a draft only; applying it stays explicit and
       // runs the usual exit and network checks.
       if (ids.length > 1 && alive.current) {
@@ -961,6 +961,9 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, initializ
                   </>
                 );
               })()}
+              {mode === "file" && !form.id && getClientContext().mode === "local" && (
+                <LocalConfigImport busy={busy} onImport={(id) => mutate("import-local", { id })} />
+              )}
               {mode === "file" && !form.id && (
                 <ProxyYAMLInput
                   content={form.content}
@@ -996,7 +999,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, initializ
                     <label>
                       协议
                       <InlineSelect
-                        inline
+                        inline={!initializing}
                         aria-label="协议"
                         value={manual.type}
                         onValueChange={(next) =>
@@ -1043,7 +1046,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, initializ
                     <label>
                       认证方式
                       <InlineSelect
-                        inline
+                        inline={!initializing}
                         aria-label="认证方式"
                         value={manual.sshAuth}
                         onValueChange={(next) => setManual({

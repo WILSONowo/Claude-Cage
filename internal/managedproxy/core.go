@@ -163,6 +163,9 @@ func apiWithClient(ctx context.Context, client *http.Client, method, path string
 // and is treated as a timeout only for forward compatibility. Only fixed text and the API stage are
 // reported; node addresses and core output stay out of the message.
 func DelayError(err error) error {
+	if err == nil {
+		return nil
+	}
 	var core *coreError
 	if !errors.As(err, &core) {
 		return fmt.Errorf("测速失败：%w", err)
@@ -170,10 +173,10 @@ func DelayError(err error) error {
 	switch {
 	case core.status == http.StatusNotFound:
 		return errors.New("节点未载入核心；请先应用节点以载入当前列表")
-	case core.status == http.StatusGatewayTimeout || core.status == http.StatusRequestTimeout:
-		return errors.New("测速超时：节点已载入核心，但 5 秒内没有收到测速地址的响应；请检查节点或上游代理")
+	case core.status == http.StatusGatewayTimeout || core.status == http.StatusRequestTimeout || errors.Is(err, context.DeadlineExceeded):
+		return errors.New("本次测速超时")
 	case core.status == http.StatusServiceUnavailable:
-		return errors.New("测速失败：节点已载入核心，但连接节点或上游代理时出错；请检查节点或上游代理")
+		return errors.New("本次未测得延迟，请重试")
 	case core.status != 0:
 		return fmt.Errorf("测速失败：代理核心返回 HTTP %d", core.status)
 	case strings.HasPrefix(core.stage, "api.transport"):

@@ -61,6 +61,7 @@ async function verify(page, entry, mode, width) {
 
 for (const entry of ["initialization", "settings"]) {
   const initializing = entry === "initialization";
+  let localScans = 0;
   const { page, browser, errors } = await createWorkbench({
     waitForReady: false, initialization: { required: initializing, tracked: true },
     clientContext: { mode: "local", connection_id: "local", client_platform: "windows", server_platform: "windows" },
@@ -68,6 +69,10 @@ for (const entry of ["initialization", "settings"]) {
       state.status.local_vm_storage = true;
       state.appearance.mode = "dark";
       await page.emulateMedia({ colorScheme: "dark" });
+      await page.route("**/api/proxy/local-configs", route => {
+        localScans++;
+        return route.fulfill({ json: { configs: [{ id: "fixture", client: "Clash Party", name: "测试配置", nodes: 2 }] } });
+      });
       const fixtures = {
         "environment/storage": { directory: "D:\\Cage", has_environment: false },
         "environment/guest-systems": { fresh: true, available: true, system: "debian" },
@@ -92,7 +97,23 @@ for (const entry of ["initialization", "settings"]) {
       const form = page.locator(".proxy-import");
       for (const [mode, name] of [["url", "订阅链接"], ["yaml", "本地 YAML"], ["manual", "手动节点"]]) {
         await form.getByRole("button", { name, exact: true }).click();
-        if (mode === "manual") await chooseInline(form.getByRole("combobox", { name: "协议" }), "socks5");
+        if (mode === "yaml") {
+          const before = localScans;
+          await form.getByRole("button", { name: "查找本机配置" }).click();
+          await form.getByText("Clash Party · 测试配置").waitFor();
+          assert.equal(localScans, before + 1);
+        }
+        if (mode === "manual") {
+          const picker = form.getByRole("combobox", { name: "协议" });
+          if (initializing) {
+            const height = (await form.boundingBox()).height;
+            await picker.click();
+            await page.getByRole("listbox").waitFor();
+            assert.equal((await form.boundingBox()).height, height, "opening the setup picker changed form height");
+            await page.keyboard.press("Escape");
+          }
+          await chooseInline(picker, "socks5");
+        }
         await verify(page, entry, mode, width);
       }
       await chooseInline(form.getByRole("combobox", { name: "协议" }), "ssh");

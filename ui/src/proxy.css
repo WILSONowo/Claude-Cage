@@ -734,3 +734,6 @@
 .proxy-node-edit > button {
   justify-self: start;
 }
+
+.proxy-local-import { display: grid; gap: 8px; }
+.proxy-local-import > button { justify-self: start; }
