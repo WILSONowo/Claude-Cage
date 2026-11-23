@@ -30,7 +30,8 @@ func Parse(data []byte, sourceID string) ([]Node, error) {
 	return nodes, err
 }
 
-// Node-only import keeps remote files from changing listeners, routes, or file paths.
+// Node import keeps remote files from changing listeners, routes, or file paths.
+// Store.Import separately adopts the bounded source-specific node resolver list.
 func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 	if len(data) == 0 || len(data) > MaxImport {
 		return nil, nil, errors.New("配置为空或超过 8 MiB")
@@ -38,6 +39,7 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 	var input struct {
 		Proxies []map[string]any `yaml:"proxies"`
 		Payload []map[string]any `yaml:"payload"`
+		Groups  []map[string]any `yaml:"proxy-groups"`
 	}
 	yamlErr := yaml.Unmarshal(data, &input)
 	var proxies []map[string]any
@@ -51,7 +53,7 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 	if len(proxies) == 0 {
 		// Share-link lists, plain or Base64, are a YAML scalar or an error.
 		if links, reasons, ok := shareLinkNodes(data); ok {
-			proxies, presetReasons = links, reasons
+			proxies, presetReasons, input.Groups = links, reasons, nil
 		} else if yamlErr != nil {
 			return nil, nil, errors.New("无法读取订阅内容：需要 Clash/Mihomo YAML、分享链接列表或其 Base64 编码")
 		}
@@ -122,12 +124,16 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		names[name], indexes[id] = id, i
 		candidates = append(candidates, Node{ID: id, Name: name, Type: typ, Config: p})
 	}
+	groups := singleNodeGroups(input.Groups)
 	byID := map[string]Node{}
 	for _, n := range candidates {
 		p := n.Config
 		p["name"], p["udp"] = n.ID, false
 		if v, exists := p["dialer-proxy"]; exists {
 			target, ok := v.(string)
+			if ok && names[target] == "" {
+				target = resolveGroupNode(target, groups, names)
+			}
 			if !ok || names[target] == "" {
 				issues[indexes[n.ID]].Reason = "代理链必须引用同一来源中成功导入的具体节点，不能引用 DIRECT 或选择分组"
 			} else {
@@ -395,4 +401,63 @@ func hysteria2Pin(raw any) (string, error) {
 		return "", errors.New("invalid pin")
 	}
 	return hex.EncodeToString(pin), nil
+}
+
+// singleNodeGroups maps each proxy group to its members when the group lists
+// them explicitly. Groups that add members from providers or filters are left
+// out, so their membership is never guessed.
+func singleNodeGroups(groups []map[string]any) map[string][]string {
+	out := map[string][]string{}
+	for _, g := range groups {
+		name, _ := g["name"].(string)
+		raw, _ := g["proxies"].([]any)
+		if name == "" || len(raw) == 0 {
+			continue
+		}
+		dynamic := false
+		for key := range g {
+			switch optionKey(key) {
+			case "use", "include-all", "include-all-proxies", "include-all-providers", "filter", "exclude-filter", "exclude-type":
+				dynamic = true
+			}
+		}
+		if dynamic {
+			continue
+		}
+		members := make([]string, 0, len(raw))
+		for _, m := range raw {
+			member, ok := m.(string)
+			if !ok {
+				members = nil
+				break
+			}
+			members = append(members, member)
+		}
+		if members != nil {
+			if _, duplicate := out[name]; duplicate {
+				out[name] = nil
+				continue
+			}
+			out[name] = members
+		}
+	}
+	return out
+}
+
+// resolveGroupNode follows a dialer-proxy that names a group with exactly one
+// member until it reaches a node of this source. Groups with several members,
+// DIRECT, missing members and cycles are not resolved: the chosen hop of such a
+// group depends on runtime selection, which an imported node cannot carry.
+func resolveGroupNode(target string, groups map[string][]string, names map[string]string) string {
+	for range 8 {
+		members, ok := groups[target]
+		if !ok || len(members) != 1 {
+			return ""
+		}
+		target = members[0]
+		if names[target] != "" {
+			return target
+		}
+	}
+	return ""
 }

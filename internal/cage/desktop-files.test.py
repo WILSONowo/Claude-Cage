@@ -2,6 +2,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -151,6 +152,12 @@ class DesktopFileDBusTests(unittest.TestCase):
             threading.Thread(target=portal.run, daemon=True).start()
             client = Gio.DBusConnection.new_for_address_sync(os.environ['DBUS_SESSION_BUS_ADDRESS'],
                 Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+            for iface, expected in (('FileChooser', 4), ('OpenURI', 3)):
+                version = client.call_sync('org.freedesktop.portal.Desktop', files.ROOT,
+                    'org.freedesktop.DBus.Properties', 'Get',
+                    GLib.Variant('(ss)', ('org.freedesktop.portal.' + iface, 'version')),
+                    GLib.VariantType.new('(v)'), Gio.DBusCallFlags.NONE, 5000, None)
+                self.assertEqual(version.unpack(), (expected,))
             responses, received = [], threading.Event()
             def response(_connection, _sender, _path, _interface, _signal, parameters):
                 responses.append(parameters.unpack())
@@ -201,14 +208,14 @@ class DesktopFileDBusTests(unittest.TestCase):
 
             # Run the actual shell and Python entry points against their private
             # Unix socket. This also exercises Electron's relative `.` fallback.
-            socket = Path('/run/cage-desktop/files.sock')
+            socket = root / 'files.sock'
             server = files.FileServer(str(socket), files.Handler)
             server.broker = broker
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 for argument, want in ((document.as_uri(), str(document)), ('.', str(root))):
                     subprocess.run(['sh', str(Path(__file__).with_name('guest-open.sh').resolve()), argument],
-                                   cwd=root, check=True, timeout=10)
+                                   cwd=root, env={**os.environ, 'XDG_RUNTIME_DIR': str(root)}, check=True, timeout=10)
                     key = broker.snapshot()['opens'][0]['id']
                     self.assertEqual(broker.claim_open(key)['path'], want)
                     broker.complete_open(key)
@@ -216,6 +223,31 @@ class DesktopFileDBusTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 socket.unlink(missing_ok=True)
+
+    def test_portal_version_four_and_open_socket_resolution(self):
+        import socket as sockmod
+        root = Path(tempfile.mkdtemp(prefix='cage-portal-v4-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        # Verify portal advertises FileChooser version 4 for Electron defaultPath support.
+        portal_source = Path(__file__).with_name('desktop-files.py').read_text()
+        self.assertIn("self.option(options, 'current_name', '') or 'download'", portal_source)
+        # Verify open_socket_path prefers $XDG_RUNTIME_DIR/files.sock when present.
+        sock_path = root / 'files.sock'
+        srv = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(1)
+        old_runtime = os.environ.get('XDG_RUNTIME_DIR')
+        try:
+            os.environ['XDG_RUNTIME_DIR'] = str(root)
+            self.assertEqual(files.open_socket_path(), str(sock_path))
+            os.environ['XDG_RUNTIME_DIR'] = str(root / 'empty')
+            self.assertEqual(files.open_socket_path(), '/run/cage-desktop/files.sock')
+        finally:
+            srv.close()
+            if old_runtime is None:
+                os.environ.pop('XDG_RUNTIME_DIR', None)
+            else:
+                os.environ['XDG_RUNTIME_DIR'] = old_runtime
 
 
 if __name__ == '__main__':

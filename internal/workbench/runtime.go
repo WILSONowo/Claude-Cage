@@ -29,6 +29,7 @@ const previousDNSFile = "previous-dns.json"
 
 var loadConfig = cage.Load
 var defaultConfig = cage.DefaultConfig
+var probeSettingsLocation = probeEnvironmentLocation
 
 type guestCredentials struct {
 	Token        string  `json:"token"`
@@ -417,8 +418,8 @@ func (s *Server) startEnvironment(syncTimezone bool) error {
 			_ = s.closeProxyGate(e.Error())
 			return e
 		}
-		bound, _ := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(s.profile), "config.yaml"))
-		if bound != name || proxyDNSOutdated(p, cfg) || !managedproxy.Running(s.operationContext(), s.profile, p) {
+		configPath := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
+		if !managedproxy.BindingMatches(configPath, name) || proxyDNSOutdated(p, cfg) || !managedproxy.Running(s.operationContext(), s.profile, p) {
 			// Every core start changes the report generation, including recovery.
 			if e = s.activateProxy(p, cfg); e != nil {
 				return e
@@ -582,7 +583,7 @@ func (s *Server) apply(v savedProfile, validate bool) error {
 	return s.applyWithOptions(v, validate, false)
 }
 
-func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool) error {
+func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool) (applyErr error) {
 
 	old, err := loadConfig(s.configPath)
 	if err != nil {
@@ -604,10 +605,57 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	}
 	s.mu.Unlock()
 	changed := old != v.Config || oldPrefs.AutoTimezone != v.Preferences.AutoTimezone || oldPrefs.AutoLanguage != v.Preferences.AutoLanguage
+	// Hold the guest gate closed while the selected core tests the new DNS.
+	// Keep the prior resolver configuration restorable until all settings files
+	// are saved. Startup also reconciles the store with the committed settings.
+	dnsCommitted := false
+	bootstrapChanged := !slices.Equal(old.BootstrapEndpoints(), v.Config.BootstrapEndpoints())
+	if validate && bootstrapChanged && old.RequireManagedProxy(s.profile) == nil {
+		before, err := managedproxy.Applied(s.profile, old.ProxyURL, old.ProxyRevision)
+		if err != nil {
+			return err
+		}
+		candidate := before
+		candidate.GuestDNS, candidate.BootstrapDNS = v.Config.DNSEndpoints(), v.Config.BootstrapEndpoints()
+		ctx := s.operationContext()
+		if err = validateProxyCore(ctx, s.profile, candidate); err != nil {
+			return err
+		}
+		if err = s.closeProxyGate("正在验证节点 DNS，外网等待重新检查"); err != nil {
+			return err
+		}
+		running := managedproxy.Running(ctx, s.profile, before)
+		if err = candidate.Save(s.profile); err != nil {
+			return err
+		}
+		defer func() {
+			if dnsCommitted {
+				return
+			}
+			stopErr := managedproxy.Stop(s.profile)
+			restoreErr := before.Save(s.profile)
+			if running && stopErr == nil {
+				recovery, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				stopErr = startProxyCore(recovery, s.profile, before)
+			}
+			if err := errors.Join(restoreErr, stopErr); err != nil {
+				applyErr = errors.Join(applyErr, fmt.Errorf("恢复原节点 DNS 失败：%w", err))
+			}
+		}()
+		// Start can reuse a healthy core on the same interface. Its old DNS
+		// cache must not participate in validation of the replacement.
+		if err = managedproxy.Stop(s.profile); err != nil {
+			return err
+		}
+		if err = startProxyCore(ctx, s.profile, candidate); err != nil {
+			return err
+		}
+	}
 	var pendingStaticDraftErr error
 	if changed && validate && old.RequireManagedProxy(s.profile) == nil {
 		s.setMessage("正在验证新出口，现有环境保持运行…")
-		loc, e := probeEnvironmentLocation(s.operationContext(), v.Config, v.Preferences)
+		loc, e := probeSettingsLocation(s.operationContext(), v.Config, v.Preferences)
 		if err := s.finishLocationProbe(v.Config, loc, e); err != nil {
 			return err
 		}
@@ -623,7 +671,7 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 					}
 					staticAllowed = true
 				}
-				if saveStaticDraft && staticAllowed {
+				if saveStaticDraft && staticAllowed && !bootstrapChanged {
 					// Offline static draft never treats manual input as live
 					// observation evidence and never authorizes outbound traffic.
 					v.Config.Timezone, v.Config.Locale, v.Config.BrowserLanguage = old.Timezone, old.Locale, old.BrowserLanguage
@@ -710,6 +758,7 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 		_ = cage.SaveDNSOptions(s.configPath, old.DNS)
 		return err
 	}
+	dnsCommitted = true
 	s.mu.Lock()
 	s.preferences = v.Preferences
 	token, ready := s.credentials.Token, s.ready

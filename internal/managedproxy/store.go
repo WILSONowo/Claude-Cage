@@ -42,6 +42,7 @@ type Source struct {
 	Usage     string      `json:"usage,omitempty"`
 	Nodes     []Node      `json:"nodes"`
 	Skipped   []NodeIssue `json:"skipped,omitempty"`
+	NodeDNS   []string    `json:"node_dns,omitempty"`
 }
 type Store struct {
 	Version      int                          `json:"version"`
@@ -204,7 +205,11 @@ func (s *Store) Import(name, rawURL string, data []byte, id string, interval int
 	if err != nil {
 		return err
 	}
-	src := Source{ID: id, Name: name, URL: rawURL, Interval: interval, Updated: time.Now(), Attempted: time.Now(), Nodes: nodes, Usage: usage, Skipped: skipped}
+	nodeDNS, err := subscriptionNodeDNS(data)
+	if err != nil {
+		return fmt.Errorf("%w：%s", ErrSourceDNS, err)
+	}
+	src := Source{NodeDNS: nodeDNS, ID: id, Name: name, URL: rawURL, Interval: interval, Updated: time.Now(), Attempted: time.Now(), Nodes: nodes, Usage: usage, Skipped: skipped}
 	for i := range s.Sources {
 		if s.Sources[i].ID == id {
 			// Refresh must retain every hop of the saved route, including legacy
@@ -355,6 +360,13 @@ func (s Store) Runtime(profile string) ([]byte, error) {
 	// Infrastructure DNS bootstraps only the core's server domains. Guest DNS
 	// remains behind Cage Egress, and there is no host-system resolver fallback.
 	dns := map[string]any{"enable": true, "ipv6": false, "use-hosts": false, "use-system-hosts": false, "default-nameserver": s.NodeResolvers(), "proxy-server-nameserver": s.NodeResolvers(), "nameserver": s.coreNameservers()}
+	policies, err := s.sourceDNSPolicies()
+	if err != nil {
+		return nil, err
+	}
+	if len(policies) > 0 {
+		dns["proxy-server-nameserver-policy"] = policies
+	}
 	config := map[string]any{"mixed-port": s.Port, "bind-address": "127.0.0.1", "allow-lan": false, "authentication": []string{"cage:" + s.Auth}, "skip-auth-prefixes": []string{}, "mode": "rule", "ipv6": routeHasIPv6Server(route, originals), "log-level": "warning", "find-process-mode": "off", "external-controller-unix": Socket(profile), "tun": map[string]any{"enable": false}, "dns": dns, "geo-auto-update": false, "profile": map[string]any{"store-selected": false}, "proxies": proxies, "proxy-groups": []any{map[string]any{"name": Group, "type": "select", "proxies": []string{s.Selected}}}, "rules": []string{"MATCH," + Group}}
 	// Measure a request on the established connection rather than folding
 	// protocol and TLS setup into the node's displayed HTTP latency.

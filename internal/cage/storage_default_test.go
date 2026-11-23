@@ -3,6 +3,7 @@ package cage
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -41,5 +42,41 @@ func TestWindowsInitialDataDirectoryAndApplicationBoundary(t *testing.T) {
 	}
 	if err := validateStorageTarget(profile, data, app, "windows"); err == nil {
 		t.Fatal("unmarked installation allowed data inside app")
+	}
+}
+
+func TestWindowsInitialDataDirectorySkipsAppData(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("packaged Windows storage selection")
+	}
+	_, root := newStorageFixture(t)
+	other := filepath.Join(root, "other")
+	if err := os.Mkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"LOCALAPPDATA", "APPDATA", "TMP", "TEMP"} {
+		t.Setenv(key, other)
+	}
+	appData := filepath.Join(root, "AppData", "Local")
+	app := filepath.Join(appData, "Programs", "Cage")
+	backend := filepath.Join(app, "resources", "cage.exe")
+	writeStorageFixture(t, backend, []byte("backend"))
+	writeStorageFixture(t, filepath.Join(app, "Cage.exe"), []byte("launcher"))
+	writeStorageFixture(t, filepath.Join(app, "Cage.install-id"), []byte("io.github.lee-xeo.claude-cage"))
+	if want := filepath.Join(app, "CageData"); InitialStorageDirectory(backend) != want {
+		t.Fatalf("did not suggest valid install storage %q", want)
+	}
+	t.Setenv("LOCALAPPDATA", appData)
+	if got := InitialStorageDirectory(backend); got != "" {
+		t.Errorf("suggested storage inside AppData: %q", got)
+	}
+
+	alias := filepath.Join(root, "alias")
+	if err := linkStorage(alias, appData); err != nil {
+		t.Fatal(err)
+	}
+	aliasedBackend := filepath.Join(alias, "Programs", "Cage", "resources", "cage.exe")
+	if got := InitialStorageDirectory(aliasedBackend); got != "" {
+		t.Errorf("suggested storage through junction to AppData: %q", got)
 	}
 }

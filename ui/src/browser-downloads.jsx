@@ -461,6 +461,28 @@ export function BrowserDownloads({
                         )}
                       </div>
                     )}
+                        {item.retryable && item.target !== "desktop" && (
+                          <button
+                            className="download-text-action"
+                            disabled={!ready || Boolean(retrying)}
+                            onClick={async () => {
+                              setRetrying(`discard:${item.id}`);
+                              try {
+                                await api("/browser/download-discard", {
+                                  id: item.id,
+                                });
+                              } catch (error) {
+                                onStatus(error.message);
+                              } finally {
+                                setRetrying("");
+                              }
+                            }}
+                          >
+                            {retrying === `discard:${item.id}`
+                              ? "正在丢弃…"
+                              : "丢弃文件"}
+                          </button>
+                        )}
                   </div>
                 </article>
               ))}

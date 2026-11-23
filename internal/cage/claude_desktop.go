@@ -11,6 +11,9 @@ var claudeDesktopSession string
 //go:embed claude-desktop-open.sh
 var claudeDesktopOpen string
 
+//go:embed desktop-finish.sh
+var desktopFinish string
+
 //go:embed claude-desktop-start.sh
 var claudeDesktopStart string
 
@@ -58,7 +61,8 @@ func ClaudeDesktopProvisionScript() string {
 		"sudo install -d -m 0755 /etc/claude-cage\n" +
 		"sudo tee /usr/local/bin/cage-claude-session >/dev/null <<'CAGE_CLAUDE_SESSION'\n" + claudeDesktopSession + "\nCAGE_CLAUDE_SESSION\n" +
 		"sudo tee /usr/local/bin/cage-claude-start >/dev/null <<'CAGE_CLAUDE_START'\n" + claudeDesktopStart + "\nCAGE_CLAUDE_START\n" +
-		"sudo chmod 0755 /usr/local/bin/cage-claude-session /usr/local/bin/cage-claude-start\n" + guestOpenScript() + `
+		"sudo tee /usr/local/bin/cage-desktop-finish >/dev/null <<'CAGE_DESKTOP_FINISH'\n" + desktopFinish + "\nCAGE_DESKTOP_FINISH\n" +
+		"sudo chmod 0755 /usr/local/bin/cage-desktop-finish /usr/local/bin/cage-claude-session /usr/local/bin/cage-claude-start\n" + guestOpenScript() + `
 printf 'cage-browser ALL=(cage) NOPASSWD: /usr/local/bin/cage-claude-open *\n' | sudo tee /etc/sudoers.d/cage-claude-desktop >/dev/null
 sudo chmod 0440 /etc/sudoers.d/cage-claude-desktop
 sudo python3 - <<'CAGE_DESKTOP_DOWNLOAD_CONFIG'
@@ -93,6 +97,7 @@ EnvironmentFile=/etc/claude-cage/environment
 RuntimeDirectory=cage-desktop
 RuntimeDirectoryMode=0700
 ExecStart=/usr/local/bin/cage-log-run /usr/local/bin/cage-claude-session
+ExecStop=/usr/local/bin/cage-desktop-finish /run/cage-desktop %n
 LogNamespace=cage
 KillMode=control-group
 TimeoutStartSec=45
