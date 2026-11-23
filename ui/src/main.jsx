@@ -31,6 +31,7 @@ import { TailscalePanel } from "./tailscale";
 import { WorkspaceSidebar } from "./workspace-sidebar";
 import { useCLISessions, sessionsChanged } from "./cli-sessions";
 import { TERMINAL_LIMIT, liveTerminalCount } from "./session-order.mjs";
+import { newTerminalKind } from "./terminal-launch.mjs";
 import { TerminalMenu } from "./terminal-menu";
 import { InitializationGate } from "./initialization";
 import { MacOSLogin } from "./macos-login";
@@ -264,6 +265,7 @@ function App() {
     liveBrowser && splitReady && (!split || browser.active === liveBrowser.id);
   const viewBeforeBrowser = useRef(null);
   const browserDismissed = useRef(false);
+  const browserViewGeneration = useRef(0);
   const lastHandoff = useRef(undefined);
   function applyGuestHandoff(snapshot) {
     const request = snapshot.handoff;
@@ -296,6 +298,8 @@ function App() {
   const closeBrowser = () => {
     const previous = viewBeforeBrowser.current;
     browserDismissed.current = true;
+    browserViewGeneration.current++;
+    setBrowserError("");
     const available = id => tabs.some(tab => tab.id === id);
     const restored = previous?.layout;
     const id = [restored?.active, restored?.other].find(available);
@@ -419,7 +423,11 @@ function App() {
   };
   const select = async (id, focusContent = true) => {
     const tab = tabs.find((t) => t.id === id);
-    if (tab && tab.kind !== "terminal") browserDismissed.current = false;
+    if (tab && tab.kind !== "terminal") {
+      browserDismissed.current = false;
+      if (browserError || !browserStreamReady.current) refreshStatus.current?.(true);
+    }
+    const generation = browserViewGeneration.current;
     setDesktopOpen(false);
     setHome(false);
     if (tab?.kind === "browser-settings") setLayout({ active: id });
@@ -432,11 +440,15 @@ function App() {
     if (tab && tab.kind !== "terminal") {
       try {
         await api("/browser/activate", { id });
+        if (generation !== browserViewGeneration.current || browserDismissed.current) return;
+        setBrowserError("");
         if (activeRef.current === id) {
           setBrowser(previous => ({ ...previous, active: id }));
           if (focusContent) remote.current?.focus();
         }
       } catch (e) {
+        if (generation !== browserViewGeneration.current || browserDismissed.current) return;
+        setBrowserError(e.message);
         notify(e.message);
       }
     }
@@ -609,8 +621,9 @@ function App() {
   };
   const createTerminal = async (path, kind, loginAccountId) => {
     setTerminalChoice(null);
+    const launchKind = await newTerminalKind(kind, settings?.claude_terminal_command, () => api("/claude-accounts"));
     const result = await api("/terminals", {
-      workspace: path, kind,
+      workspace: path, kind: launchKind,
       ...(loginAccountId && { claude_account_id: loginAccountId }),
     });
     showTerminal(result);
@@ -871,13 +884,14 @@ function App() {
         }
         if (next.ready) {
           const before = browserSnapshot.current;
+          const generation = browserViewGeneration.current;
           const fetchBrowser = !next.environment_update_required && (forceBrowser || !browserStreamReady.current || !initialized.current);
           const [browserResult, t] = await Promise.all([
             fetchBrowser ? api("/browser/tabs").then(result => {
               if (live) setBrowserError("");
               return result;
             }).catch(error => {
-              if (live && before === browserSnapshot.current) setBrowserError(next.guest_system === "macos" ? "请在环境设置中同步 macOS 组件，并确认已登录客机图形账户。" : error.message);
+              if (live && !browserDismissed.current && generation === browserViewGeneration.current && before === browserSnapshot.current) setBrowserError(next.guest_system === "macos" ? "请在环境设置中同步 macOS 组件，并确认已登录客机图形账户。" : error.message);
               return null;
             }) : null,
             api("/terminals"),
@@ -1755,7 +1769,7 @@ function App() {
         }
         <div className="workbench-main">
           {showHome && terminalHeader(null)}
-          {browserError && browserVisible && running && !connectionError && <div className="connection-banner" role="status">
+          {browserError && browserVisible && !settingsOpen && running && !connectionError && <div className="connection-banner" role="status">
             <span title={browserError}>浏览器连接中断，正在重连。</span>
             <button onClick={() => refreshStatus.current?.(true)}>重试</button>
           </div>}

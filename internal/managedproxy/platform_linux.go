@@ -153,20 +153,40 @@ func stopLinuxProcess(record linuxCoreRecord, core string) error {
 	return errors.New("Cage 代理进程未能及时停止")
 }
 
-func stopLinuxCore(profile string) error {
+func readLinuxCoreRecord(profile string) (linuxCoreRecord, error) {
+	var record linuxCoreRecord
 	path := linuxCoreRecordPath(profile)
-	if err := host.CheckPrivateFile(path); os.IsNotExist(err) {
-		return nil
-	} else if err != nil {
-		return err
+	if err := host.CheckPrivateFile(path); err != nil {
+		return record, err
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return record, err
 	}
-	var record linuxCoreRecord
 	if len(b) > 4096 || json.Unmarshal(b, &record) != nil || record.PID <= 1 || record.Started == 0 || record.BootID == "" {
-		return errors.New("Cage 代理进程记录无效")
+		return record, errors.New("Cage 代理进程记录无效")
+	}
+	return record, nil
+}
+
+// A Linux core can outlive the guest. Ignore stale process records and socket
+// files after a crash, without sending health or delay requests on idle ticks.
+func StandaloneCoreRunning(profile string) bool {
+	record, err := readLinuxCoreRecord(profile)
+	if err != nil {
+		return false
+	}
+	current, err := identifyLinuxCore(record.PID)
+	return err == nil && current == record
+}
+
+func stopLinuxCore(profile string) error {
+	record, err := readLinuxCoreRecord(profile)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 	core, err := CorePath()
 	if err != nil {
@@ -176,7 +196,7 @@ func stopLinuxCore(profile string) error {
 		return err
 	}
 	_ = os.Remove(Socket(profile))
-	return os.Remove(path)
+	return os.Remove(linuxCoreRecordPath(profile))
 }
 
 func startLinuxCore(ctx context.Context, profile string, s Store) error {

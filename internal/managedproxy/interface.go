@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -147,6 +148,45 @@ func BoundInterface(path string) (string, error) {
 		return "", err
 	}
 	return config.Interface, nil
+}
+
+// RebindStandalone reloads the current runtime configuration in place. Never
+// start a process here: the user may have stopped the proxy since observation.
+func RebindStandalone(ctx context.Context, profile string) error {
+	name, err := PhysicalInterface(ctx)
+	if err != nil {
+		return err
+	}
+	dir := Dir(profile)
+	path := filepath.Join(dir, "config.yaml")
+	current, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	updated, err := BindInterface(current, name)
+	if err != nil {
+		return err
+	}
+	next, err := os.CreateTemp(dir, ".rebind-*.yaml")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(next.Name())
+	if _, err = next.Write(updated); err == nil {
+		err = next.Sync()
+	}
+	if closeErr := next.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	// Send only the private local filename. Publish it as the current config
+	// after Mihomo accepts it so a failed reload can be retried.
+	if err := API(ctx, profile, "PUT", "/configs", map[string]string{"path": next.Name()}, nil); err != nil {
+		return err
+	}
+	return os.Rename(next.Name(), path)
 }
 
 // BindingMatches reports whether the runtime config at path matches both the

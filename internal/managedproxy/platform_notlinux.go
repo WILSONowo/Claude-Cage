@@ -10,7 +10,8 @@ import (
 func startLinuxCore(context.Context, string, Store) error {
 	return errors.New("Linux core is unavailable on this platform")
 }
-func stopLinuxCore(string) error { return errors.New("Linux core is unavailable on this platform") }
+func stopLinuxCore(string) error        { return errors.New("Linux core is unavailable on this platform") }
+func StandaloneCoreRunning(string) bool { return false }
 func linuxPhysicalInterface(context.Context) (string, error) {
 	return "", errors.New("Linux interface is unavailable on this platform")
 }

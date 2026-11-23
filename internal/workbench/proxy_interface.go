@@ -20,6 +20,7 @@ type proxyInterfaceObservation struct {
 	name, configuration, jobID string
 	bound                      string
 	bindingMatches             bool
+	standalone                 bool
 	bindingErr                 error
 	err                        error
 }
@@ -31,17 +32,20 @@ func (s *Server) observeProxyInterface(ctx context.Context) proxyInterfaceObserv
 	if job.Running {
 		return proxyInterfaceObservation{}
 	}
-	// A stopped Lima guest is known to have no traffic. Native guest
-	// supervision also runs during reconnect, before the guest has reported
-	// its state. A container state check itself runs an engine command.
+	// Native guest supervision also runs during reconnect. Avoid a container
+	// state query here since it invokes an engine command.
+	standalone := false
 	if s.macosGuest == nil && s.windowsGuest == nil && !containerenv.Configured(s.profile) && !s.vmRunning() {
-		return proxyInterfaceObservation{}
+		standalone = managedproxy.StandaloneCoreRunning(s.profile)
+		if !standalone {
+			return proxyInterfaceObservation{}
+		}
 	}
 	cfg, err := loadConfig(s.configPath)
 	if err != nil {
 		return proxyInterfaceObservation{}
 	}
-	observed := proxyInterfaceObservation{configuration: cfg.Fingerprint(), jobID: job.ID}
+	observed := proxyInterfaceObservation{configuration: cfg.Fingerprint(), jobID: job.ID, standalone: standalone}
 	configPath := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
 	observed.bound, observed.bindingErr = managedproxy.BoundInterface(configPath)
 	if s.proxyStore.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision) != nil {
@@ -87,7 +91,7 @@ func (s *Server) applyProxyInterfaceObservation(observed proxyInterfaceObservati
 	if lost && time.Now().Before(retry) {
 		return
 	}
-	if !s.vmRunning() {
+	if !s.vmRunning() && !(observed.standalone && managedproxy.StandaloneCoreRunning(s.profile)) {
 		return
 	}
 	// Revoke the previous report before the asynchronous recovery can start.
@@ -102,14 +106,14 @@ func (s *Server) applyProxyInterfaceObservation(observed proxyInterfaceObservati
 	s.proxyNetworkLost = true
 	s.proxyNetworkRetry = time.Now().Add(15 * time.Second)
 	s.mu.Unlock()
-	_, _ = s.submitJob("proxy-network", s.rebindProxyInterface)
+	_, _ = s.submitJob("proxy-network", func() error { return s.rebindProxyInterface(observed.standalone) })
 }
 
 func (s *Server) monitorProxyInterface() {
 	s.applyProxyInterfaceObservation(s.observeProxyInterface(s.lifetimeContext()))
 }
 
-func (s *Server) rebindProxyInterface() (returned error) {
+func (s *Server) rebindProxyInterface(standalone bool) (returned error) {
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -135,6 +139,12 @@ func (s *Server) rebindProxyInterface() (returned error) {
 	p, err := managedproxy.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision)
 	if err != nil {
 		return err
+	}
+	if !s.vmRunning() {
+		if !standalone || !managedproxy.StandaloneCoreRunning(s.profile) {
+			return nil
+		}
+		return managedproxy.RebindStandalone(s.operationContext(), s.profile)
 	}
 	return s.applyProxy(p, cfg, nil, false)
 }
