@@ -1,3 +1,4 @@
+import { mobileText } from "./language.mjs";
 import React, { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
@@ -17,10 +18,6 @@ export function InlineSelect({ label, value, options, onChange, onLongPress, foo
   const selected = options.find(item => item.value === value);
   const visible = open && !disabled;
   const position = useSelectPopup(visible, trigger, list, options.length);
-  const activeIndex = options.findIndex(item => item.value === cursor);
-  useEffect(() => {
-    if (visible && activeIndex >= 0) list.current?.querySelector('[data-active]')?.scrollIntoView({ block: "nearest" });
-  }, [visible, activeIndex]);
   const cancelHold = () => { clearTimeout(hold.current); hold.current = null; };
   useEffect(() => {
     if (!visible) return;
@@ -49,7 +46,7 @@ export function InlineSelect({ label, value, options, onChange, onLongPress, foo
   const keys = event => {
     if (event.nativeEvent.isComposing) return;
     const index = Math.max(0, options.findIndex(item => item.value === cursor));
-    if (event.key === "Escape" && open) {event.preventDefault(); event.stopPropagation(); setOpen(false);}
+    if (event.key === "Escape") {event.preventDefault(); setOpen(false);}
     else if (event.key === "Tab") setOpen(false);
     else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
       event.preventDefault();
@@ -81,15 +78,14 @@ export function InlineSelect({ label, value, options, onChange, onLongPress, foo
   return <div className="inline-select" ref={root}>
     <button type="button" className="inline-select-trigger" ref={trigger} role="combobox" aria-label={label}
       aria-haspopup="listbox" aria-expanded={visible} aria-controls={visible ? id : undefined}
-      aria-activedescendant={visible && activeIndex >= 0 ? id + "-" + activeIndex : undefined}
+      aria-activedescendant={visible ? id + "-" + options.findIndex(item => item.value === cursor) : undefined}
       aria-describedby={footer ? id + "-hint" : undefined} disabled={disabled} onKeyDown={keys}
       {...(selected ? pointerHandlers(selected) : {})}
       onClick={() => {if (held.current) {held.current = false; return;} setCursor(value); setOpen(!visible);}}>
       {icon}<span>{selected?.label || label}</span><ChevronDown size={14} aria-hidden="true" />
     </button>
     {visible && createPortal(<div className="inline-select-popover" ref={list} style={position}>
-      <div className="inline-select-options" role="listbox" id={id} aria-label={label + "选项"}>
-        {!options.length && <span className="inline-select-hint">暂无选项</span>}
+      <div className="inline-select-options" role="listbox" id={id} aria-label={label + mobileText("选项")}>
         {options.map((item, index) => <div key={item.value} role="option" id={id + "-" + index}
           aria-selected={item.value === value} data-active={item.value === cursor || undefined}
           {...pointerHandlers(item)} onMouseDown={event => event.preventDefault()}

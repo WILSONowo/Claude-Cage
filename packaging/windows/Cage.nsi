@@ -47,9 +47,12 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Cage contributors"
 !endif
 
 !define MUI_ABORTWARNING
+!define MUI_LANGDLL_ALLLANGUAGES
+!define MUI_LANGDLL_WINDOWTITLE "Cage"
+!define MUI_LANGDLL_INFO "$(CageInstallerLanguage)"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Cage.exe"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
-!define MUI_FINISHPAGE_TEXT "Cage is installed.$\r$\n$\r$\nIf virtualization is unavailable, enable Windows Hypervisor Platform in Windows Features and restart Windows. Your projects and Cage data are preserved during upgrades and uninstall."
+!define MUI_FINISHPAGE_TEXT "$(CageFinishHelp)"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${APP_DIR}/LICENSE.txt"
 !define MUI_DIRECTORYPAGE_TEXT_TOP "$(CageDirectoryHelp)"
@@ -59,22 +62,6 @@ Page custom ShortcutOptionsPage ShortcutOptionsLeave
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
-!insertmacro MUI_LANGUAGE "English"
-!insertmacro MUI_LANGUAGE "SimpChinese"
-
-LangString CageDirectoryHelp ${LANG_ENGLISH} "Choose where to install the Cage application. On first launch, you can choose a separate drive for the Linux image, download cache, and virtual disks before starting the environment."
-LangString CageDirectoryHelp ${LANG_SIMPCHINESE} "请选择 Cage 程序的安装目录。首次打开 Cage 后，可以在启动环境前单独选择存放 Linux 镜像、下载缓存和虚拟磁盘的磁盘。"
-LangString CageShortcutsTitle ${LANG_ENGLISH} "Shortcuts"
-LangString CageShortcutsTitle ${LANG_SIMPCHINESE} "快捷方式"
-LangString CageShortcutsHelp ${LANG_ENGLISH} "Choose where to add Cage shortcuts for your Windows account."
-LangString CageShortcutsHelp ${LANG_SIMPCHINESE} "选择为当前 Windows 用户添加的 Cage 快捷方式。"
-LangString CageDesktopShortcut ${LANG_ENGLISH} "Add a desktop shortcut"
-LangString CageDesktopShortcut ${LANG_SIMPCHINESE} "添加桌面快捷方式"
-LangString CageStartMenuShortcuts ${LANG_ENGLISH} "Add to the Start menu"
-LangString CageStartMenuShortcuts ${LANG_SIMPCHINESE} "添加到开始菜单"
-LangString CageConfirmStop ${LANG_ENGLISH} "Stop the local Cage environment and continue installing? Running terminal tasks will end. Save your work before continuing."
-LangString CageConfirmStop ${LANG_SIMPCHINESE} "停止本地 Cage 环境并继续安装？运行中的终端任务会结束，请先保存工作。"
-
 !include "CageInstallerOptions.nsh"
 Var StageDir
 Var BackupDir
@@ -94,6 +81,11 @@ Var CloseProof
 Var CloseInteractive
 Var ClosePipe
 Var BrokerPid
+Var InstallerSystemLanguage
+Var BusyImage
+
+!include "CageInstallerLanguages.nsh"
+!include "CageInstallerLanguageSelection.nsh"
 
 Function WriteInstallDiagnostic
   ${If} $DiagnosticFile != ""
@@ -196,12 +188,12 @@ FunctionEnd
   Pop $1
   ${If} $0 == 0
     SetErrorLevel 2
-    !insertmacro AbortTransaction "无法锁定 Cage 安装操作，请核对系统权限后重试。"
+    !insertmacro AbortTransaction "$(CageSetupDetail0)"
   ${EndIf}
   StrCpy $InstallationMutex $0
   ${If} $1 == 183
     SetErrorLevel 2
-    !insertmacro AbortTransaction "另一个 Cage 安装或卸载仍在进行，请等待完成后重试。"
+    !insertmacro AbortTransaction "$(CageSetupDetail1)"
   ${EndIf}
 !macroend
 
@@ -248,6 +240,7 @@ Function ShortcutOptionsPage
   ${If} $0 == error
     Abort
   ${EndIf}
+  nsDialogs::SetRTL $(^RTL)
   ${NSD_CreateCheckbox} 0 8u 100% 16u "$(CageDesktopShortcut)"
   Pop $DesktopShortcutControl
   ${NSD_SetState} $DesktopShortcutControl $DesktopShortcut
@@ -314,13 +307,59 @@ FunctionEnd
       Call un.WriteInstallDiagnostic
 !endif
       SetErrorLevel 2
-      !insertmacro AbortTransaction "无法访问 ${FILE}（$HelperExit）。原安装已保留。"
+      !insertmacro AbortTransaction "$(CageSetupStop)"
     ${EndIf}
     System::Call 'kernel32::CloseHandle(p r0)'
   ${EndIf}
 !macroend
 
+; Records the first busy image in $BusyImage and leaves the decision to the caller.
+!macro ProbeStopped FILE
+  ${If} $BusyImage == ""
+  ${AndIf} ${FileExists} "$INSTDIR\${FILE}"
+    ; Exclusive write access also detects images whose VM/controller has no window.
+    ; Process exit can precede release of its executable's sharing lock.
+    ; Retry sharing/lock violations briefly; never replace an image still in use.
+    Push $1
+    Push $2
+    StrCpy $1 0
+    ${Do}
+      System::Call 'kernel32::CreateFileW(w "$INSTDIR\${FILE}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r0 ?e'
+      Pop $2
+      ${If} $0 != -1
+        ${ExitDo}
+      ${EndIf}
+      ${If} $2 != 32
+      ${AndIf} $2 != 33
+        ${ExitDo}
+      ${EndIf}
+      IntOp $1 $1 + 1
+      ${If} $1 >= 30
+        ${ExitDo}
+      ${EndIf}
+      Sleep 100
+    ${Loop}
+    Pop $2
+    Pop $1
+    ${If} $0 == -1
+      StrCpy $BusyImage "${FILE}"
+    ${Else}
+      System::Call 'kernel32::CloseHandle(p r0)'
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro ProbeApplicationStopped
+  StrCpy $BusyImage ""
+  !insertmacro ProbeStopped "Cage.exe"
+  !insertmacro ProbeStopped "resources\cage.exe"
+  !insertmacro ProbeStopped "resources\mihomo.exe"
+  !insertmacro ProbeStopped "resources\runtime\qemu\qemu-system-x86_64.exe"
+!macroend
+
 Function .onInit
+  !insertmacro CageSelectInstallerLanguage
+  StrCpy $InstallerSystemLanguage $LANGUAGE
   StrCpy $InstallOutcome "running"
   StrCpy $HelperExit ""
   SetShellVarContext current
@@ -355,13 +394,13 @@ Function .onInit
   ${EndIf}
   !insertmacro InstallPhase "initializing"
   ${IfNot} ${IsNativeAMD64}
-    MessageBox MB_ICONSTOP "This Cage package requires an Intel/AMD 64-bit version of Windows. Windows on ARM and 32-bit Windows are not supported."
+    MessageBox MB_ICONSTOP "$(CageSetupArch)"
     SetErrorLevel 1633
     Quit
   ${EndIf}
   ReadRegStr $0 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion" "CurrentBuildNumber"
   ${If} $0 < 19045
-    MessageBox MB_ICONSTOP "Cage requires Windows 10 22H2 (build 19045) or Windows 11. Update Windows and try again."
+    MessageBox MB_ICONSTOP "$(CageSetupWindows)"
     SetErrorLevel 1633
     Quit
   ${EndIf}
@@ -376,6 +415,7 @@ Function .onInit
       Quit
     ${EndIf}
   ${EndIf}
+  !insertmacro MUI_LANGDLL_DISPLAY
 FunctionEnd
 
 Function CheckDestination
@@ -384,7 +424,7 @@ Function CheckDestination
   ${OrIf} $INSTDIR == $0
   ${OrIf} $INSTDIR == "$0\"
     SetErrorLevel 2
-    !insertmacro AbortTransaction "Choose a dedicated application folder."
+    !insertmacro AbortTransaction "$(CageSetupDedicated)"
   ${EndIf}
   StrCpy $ExistingInstall "0"
   IfFileExists "$INSTDIR\Cage.install-id" existing
@@ -409,7 +449,7 @@ Function CheckDestination
     Goto done
   foreign:
     SetErrorLevel 2
-    !insertmacro AbortTransaction "The destination contains files from another installation. Choose an empty folder."
+    !insertmacro AbortTransaction "$(CageSetupOtherFiles)"
   done:
     ClearErrors
 FunctionEnd
@@ -421,7 +461,7 @@ Function RestorePreservedFiles
   ${If} $0 != 0
     DetailPrint "$1"
     SetErrorLevel 2
-    !insertmacro AbortTransaction "安装恢复尚未完成。文件分别保留在 $BackupDir 和 $StageDir，请保留这两个目录后重试。"
+    !insertmacro AbortTransaction "$(CageSetupDetail2)"
   ${EndIf}
   ; The installation folder was kept, so the previous entries move back into it.
   nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\installation-files.ps1" -Operation attach -Target "$INSTDIR" -Source "$BackupDir" $DiagnosticArguments'
@@ -430,14 +470,14 @@ Function RestorePreservedFiles
   ${If} $0 != 0
     DetailPrint "$1"
     SetErrorLevel 2
-    !insertmacro AbortTransaction "原安装目录未能恢复。文件保留在 $BackupDir，新程序保留在 $StageDir。"
+    !insertmacro AbortTransaction "$(CageSetupDetail3)"
   ${EndIf}
   nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\installation-files.ps1" -Operation complete -Target "$INSTDIR" -Receipt "$TransactionRecord" $DiagnosticArguments'
   Pop $0
   Pop $1
   ${If} $0 != 0
     SetErrorLevel 2
-    !insertmacro AbortTransaction "仍有文件需要核对，安装回执保留在 $TransactionRecord。请保留相关目录后处理。"
+    !insertmacro AbortTransaction "$(CageSetupDetail4)"
   ${EndIf}
 FunctionEnd
 
@@ -761,7 +801,7 @@ Section "Cage" Main
     SetOutPath "$TEMP"
     RMDir /r "$StageDir"
     SetErrorLevel 2
-    !insertmacro AbortTransaction "Could not unpack Cage. Check free disk space and folder permissions."
+    !insertmacro AbortTransaction "$(CageSetupUnpack)"
   ${EndIf}
 
   ; Install the bundled offline runtime only when WebView2 is absent.
@@ -774,7 +814,7 @@ Section "Cage" Main
   ${OrIf} $0 == "0.0.0.0"
     ${If} $1 == ""
     ${OrIf} $1 == "0.0.0.0"
-      DetailPrint "Installing the bundled Microsoft WebView2 runtime..."
+      DetailPrint "$(CageSetupWebView)"
       !insertmacro InstallPhase "installing_webview_runtime"
       ExecWait '"$StageDir\resources\runtime\MicrosoftEdgeWebView2RuntimeInstallerX64.exe" /silent /install' $0
       StrCpy $HelperExit $0
@@ -783,7 +823,7 @@ Section "Cage" Main
         SetOutPath "$TEMP"
         RMDir /r "$StageDir"
         SetErrorLevel 2
-        !insertmacro AbortTransaction "Microsoft WebView2 installation failed ($0). Install the runtime and retry."
+        !insertmacro AbortTransaction "$(CageSetupWebViewError)"
       ${EndIf}
     ${EndIf}
   ${EndIf}
@@ -802,7 +842,7 @@ Section "Cage" Main
     GetTempFileName $BackupDir "$0"
     Delete "$BackupDir"
   ${EndIf}
-  DetailPrint "正在检查并保留已有项目和修改文件…"
+  DetailPrint "$(CageSetupDetail6)"
   !insertmacro InstallPhase "preparing_file_transaction"
   ; CageData is the default storage of a packaged Windows installation. It
   ; stays in place: a VM registered on it keeps its paths and open handles.
@@ -813,13 +853,26 @@ Section "Cage" Main
   Call WriteInstallDiagnostic
   DetailPrint "$1"
   ${If} $0 != 0
-    SetOutPath "$TEMP"
     RMDir /r "$StageDir"
     SetErrorLevel 2
-    !insertmacro AbortTransaction "无法安全保留现有文件，安装已停止。原安装目录已保留，请检查磁盘空间、文件占用和安装日志。"
+    !insertmacro AbortTransaction "$(CageSetupDetail7)"
   ${EndIf}
-  SetOutPath "$TEMP"
   ${If} $ExistingInstall == "1"
+    ; Cage can be opened again while the payload unpacks. Windows lets detach
+    ; rename a running image, so the old App and controller would keep running
+    ; from the backup folder and the new App would attach to that controller.
+    !insertmacro InstallPhase "rechecking_running_application"
+    !insertmacro ProbeApplicationStopped
+    ${If} $BusyImage != ""
+      StrCpy $HelperExit "application_file_in_use"
+      Call WriteInstallDiagnostic
+      nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\installation-files.ps1" -Operation complete -Target "$INSTDIR" -Receipt "$TransactionRecord" $DiagnosticArguments'
+      Pop $0
+      Pop $1
+      RMDir /r "$StageDir"
+      SetErrorLevel 2
+      !insertmacro AbortTransaction "$(CageSetupStop)"
+    ${EndIf}
     !insertmacro InstallPhase "moving_previous_application"
     ; The installation folder itself stays; only its program and personal
     ; entries move, so kept data and open handles below it are untouched.
@@ -839,9 +892,9 @@ Section "Cage" Main
       Pop $1
       RMDir /r "$StageDir"
       SetErrorLevel 2
-      !insertmacro AbortTransaction "无法替换旧程序文件。请关闭占用文件的程序后重试。"
+      !insertmacro AbortTransaction "$(CageSetupBusyFiles)"
     ${EndIf}
-    DetailPrint "正在迁入个人文件并保留原有链接…"
+    DetailPrint "$(CageSetupDetail8)"
     !insertmacro InstallPhase "moving_personal_files"
     nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\installation-files.ps1" -Operation move -Target "$StageDir" -Source "$BackupDir" -Receipt "$TransactionRecord" $DiagnosticArguments'
     Pop $0
@@ -853,7 +906,7 @@ Section "Cage" Main
       Call RestorePreservedFiles
       RMDir /r "$StageDir"
       SetErrorLevel 2
-      !insertmacro AbortTransaction "个人文件未能迁入新程序目录，原安装已恢复。请关闭占用文件的程序后重试。"
+      !insertmacro AbortTransaction "$(CageSetupDetail9)"
     ${EndIf}
   ${Else}
     RMDir "$INSTDIR"
@@ -893,8 +946,8 @@ Section "Cage" Main
       ${OrIf} $1 == 32
       ${OrIf} $1 == 33
         IntOp $2 $2 + 1
-        ${If} $2 < 10
-          Sleep 200
+        ${If} $2 < 20
+          Sleep 500
           Goto publish_fresh
         ${EndIf}
       ${EndIf}
@@ -915,12 +968,19 @@ Section "Cage" Main
       !insertmacro AbortTransaction "发布程序失败（Windows 错误 $PublishError）。请检查目录占用或权限后重试。"
     ${EndIf}
     RMDir /r "$StageDir"
+    ${If} $BackupDir == ""
+      ; A first installation has nothing to restore: remove its receipt so a
+      ; retry is not refused. The helper keeps it if any entry was involved.
+      nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\installation-files.ps1" -Operation abandon -Target "$INSTDIR" -Receipt "$TransactionRecord" $DiagnosticArguments'
+      Pop $0
+      Pop $1
+    ${EndIf}
     SetErrorLevel 2
-    !insertmacro AbortTransaction "Could not install Cage. The previous installation has been restored."
+    !insertmacro AbortTransaction "$(CageSetupRestore)"
   ${EndIf}
   ${If} $BackupDir != ""
     !insertmacro InstallPhase "cleaning_previous_application"
-    DetailPrint "正在清理已核对的旧程序文件…"
+    DetailPrint "$(CageSetupDetail10)"
     nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\installation-files.ps1" -Operation cleanup -Target "$INSTDIR" -Source "$BackupDir" -Receipt "$TransactionRecord" $DiagnosticArguments'
     Pop $0
     Pop $1
@@ -928,9 +988,9 @@ Section "Cage" Main
     Call WriteInstallDiagnostic
     DetailPrint "$1"
     ${If} $0 != 0
-      DetailPrint "旧目录中仍有需要保留的文件：$BackupDir"
+      DetailPrint "$(CageSetupDetail11)"
       SetErrorLevel 2
-      !insertmacro AbortTransaction "安装仍有待恢复的文件。请保留 $TransactionRecord 及其中记录的目录，再处理恢复。"
+      !insertmacro AbortTransaction "$(CageSetupDetail12)"
     ${EndIf}
   ${Else}
     !insertmacro InstallPhase "completing_file_transaction"
@@ -941,7 +1001,7 @@ Section "Cage" Main
     Call WriteInstallDiagnostic
     ${If} $0 != 0
       SetErrorLevel 2
-      !insertmacro AbortTransaction "安装回执未能完成，记录保留在 $TransactionRecord。"
+      !insertmacro AbortTransaction "$(CageSetupDetail13)"
     ${EndIf}
   ${EndIf}
   !insertmacro InstallPhase "registering_installation"
@@ -971,6 +1031,15 @@ Section "Cage" Main
   ${EndIf}
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "DesktopShortcut" $DesktopShortcut
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "StartMenuShortcuts" $StartMenuShortcuts
+  File /oname=$PLUGINSDIR\terminal-path.ps1 "..\..\cmd\cage\terminal-path.ps1"
+  nsExec::ExecToLog /TIMEOUT=20000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\terminal-path.ps1" -InstallLocation "$INSTDIR" -Action Register'
+  Pop $0
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=3000
+  ${If} $LANGUAGE != $InstallerSystemLanguage
+    ; Seed a fresh profile after a successful interactive installation.
+    nsExec::ExecToLog /TIMEOUT=10000 '"$INSTDIR\resources\cage.exe" interface-language --seed-windows-id "$LANGUAGE"'
+    Pop $0
+  ${EndIf}
   !insertmacro InstallPhase "completed"
   !insertmacro ReleaseInstallationMutex
   SetErrorLevel 0
@@ -986,6 +1055,7 @@ Function DiscardEmptyFreshReceipt
 FunctionEnd
 
 Function un.onInit
+  !insertmacro CageSelectInstallerLanguage
   StrCpy $InstallOutcome "running"
   StrCpy $HelperExit ""
   StrCpy $DiagnosticArguments ""
@@ -1004,7 +1074,7 @@ Function un.onInit
     StrCpy $HelperExit "identity_mismatch"
     Call un.WriteInstallDiagnostic
     SetErrorLevel 2
-    !insertmacro AbortTransaction "This is not a Cage installation folder."
+    !insertmacro AbortTransaction "$(CageSetupIdentity)"
   ${EndIf}
   !insertmacro UninstallPhase "checking_stopped_processes"
   !insertmacro CheckStopped "Cage.exe" desktop 0
@@ -1021,7 +1091,7 @@ Section "Uninstall"
     StrCpy $HelperExit "pending_install_transaction"
     Call un.WriteInstallDiagnostic
     SetErrorLevel 2
-    !insertmacro AbortTransaction "存在待恢复的安装事务，请先处理 $INSTDIR.cage-installation.json 中记录的目录。"
+    !insertmacro AbortTransaction "$(CageSetupDetail14)"
   ${EndIf}
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
@@ -1040,9 +1110,13 @@ Section "Uninstall"
   DetailPrint "$1"
   ${If} $0 != 0
     SetErrorLevel 2
-    !insertmacro AbortTransaction "部分程序文件正在使用或无法读取，卸载未完成。个人文件已保留，请关闭占用程序后重试。"
+    !insertmacro AbortTransaction "$(CageSetupDetail15)"
   ${EndIf}
   !insertmacro UninstallPhase "removing_shortcuts_and_registration"
+  File /oname=$PLUGINSDIR\terminal-path.ps1 "..\..\cmd\cage\terminal-path.ps1"
+  nsExec::ExecToLog /TIMEOUT=20000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\terminal-path.ps1" -InstallLocation "$INSTDIR" -Action Unregister'
+  Pop $0
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=3000
   ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
   ${If} $0 == $INSTDIR
     Delete "$DESKTOP\Cage.lnk"

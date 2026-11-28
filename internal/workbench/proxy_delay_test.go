@@ -18,50 +18,6 @@ import (
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
 
-func TestProxyDelayMakesOneRequestWithTenSecondLimit(t *testing.T) {
-	profile, err := os.MkdirTemp("", "cage-delay-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(profile) })
-	socket := managedproxy.Socket(profile)
-	if err := host.EnsurePrivateDir(filepath.Dir(socket)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(socket)) })
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var calls atomic.Int32
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		if r.URL.Query().Get("timeout") != "10000" || r.URL.Query().Get("url") != "https://www.gstatic.com/generate_204" {
-			t.Error("unexpected delay probe query")
-		}
-		switch r.URL.Path {
-		case "/proxies/stalled/delay":
-			<-r.Context().Done()
-		case "/proxies/unavailable/delay":
-			w.WriteHeader(http.StatusServiceUnavailable)
-		default:
-			t.Errorf("unexpected controller request: %s", r.URL.Path)
-		}
-	})}
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Close() })
-	for i, node := range []string{"unavailable", "stalled"} {
-		start := time.Now()
-		_, err := measureProxyDelay(context.Background(), profile, node)
-		if err == nil || calls.Load() != int32(i+1) {
-			t.Fatalf("%s: calls=%d, err=%v", node, calls.Load(), err)
-		}
-		if node == "stalled" && (!strings.Contains(err.Error(), "超时") || time.Since(start) > 11*time.Second) {
-			t.Fatalf("stalled request: elapsed=%s, err=%v", time.Since(start), err)
-		}
-	}
-}
-
 func TestProxyDelayBatchBoundsConcurrencyAndKeepsSelection(t *testing.T) {
 	s := testServer(t)
 	p, _ := managedproxy.Load(s.profile)
@@ -161,5 +117,49 @@ func TestProxyDelayBatchBoundsConcurrencyAndKeepsSelection(t *testing.T) {
 	single, _ := json.Marshal(proxyInput{NodeID: order[1]})
 	if w := request(s, "POST", "/api/proxy/delay", s.origin, string(single), true); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"delay":40}` {
 		t.Fatalf("single-node reply changed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestProxyDelayMakesOneRequestWithTenSecondLimit(t *testing.T) {
+	profile, err := os.MkdirTemp("", "cage-delay-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(profile) })
+	socket := managedproxy.Socket(profile)
+	if err := host.EnsurePrivateDir(filepath.Dir(socket)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(socket)) })
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Query().Get("timeout") != "10000" || r.URL.Query().Get("url") != "https://www.gstatic.com/generate_204" {
+			t.Error("unexpected delay probe query")
+		}
+		switch r.URL.Path {
+		case "/proxies/stalled/delay":
+			<-r.Context().Done()
+		case "/proxies/unavailable/delay":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			t.Errorf("unexpected controller request: %s", r.URL.Path)
+		}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	for i, node := range []string{"unavailable", "stalled"} {
+		start := time.Now()
+		_, err := measureProxyDelay(context.Background(), profile, node)
+		if err == nil || calls.Load() != int32(i+1) {
+			t.Fatalf("%s: calls=%d, err=%v", node, calls.Load(), err)
+		}
+		if node == "stalled" && (!strings.Contains(err.Error(), "超时") || time.Since(start) > 11*time.Second) {
+			t.Fatalf("stalled request: elapsed=%s, err=%v", time.Since(start), err)
+		}
 	}
 }

@@ -2,7 +2,10 @@ import React, { useEffect, useRef, useState } from "react";
 import { Activity } from "lucide-react";
 import { api } from "./api";
 
+import { useTranslation } from "./interface-language.mjs";
+
 export function NetworkLatency({ enabled }) {
+  const tr = useTranslation();
   const [sample, setSample] = useState(null);
   const [pending, setPending] = useState(false);
   const active = useRef(null);
@@ -51,13 +54,13 @@ export function NetworkLatency({ enabled }) {
   return (
     <button
       className="status-latency"
-      aria-label={`网络延迟：${label}`}
-      title={enabled ? pending ? "正在测速" : sample?.detail || "点击测量当前节点延迟" : "环境连接后可测速"}
+      aria-label={tr("网络延迟：{0}", tr(label))}
+      title={tr(enabled ? pending ? "正在测速" : sample?.detail || "点击测量当前节点延迟" : "环境连接后可测速")}
       disabled={!enabled || pending}
       onClick={measure}
     >
       <Activity size={12} />
-      <span>{label}</span>
+      <span>{tr(label)}</span>
     </button>
   );
 }

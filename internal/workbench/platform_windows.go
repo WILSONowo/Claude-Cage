@@ -3,7 +3,6 @@ package workbench
 import (
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 
@@ -42,15 +41,30 @@ func unlockController(f *os.File) error {
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, new(windows.Overlapped))
 }
 func controllerLockContended(err error) bool { return errors.Is(err, windows.ERROR_LOCK_VIOLATION) }
+
+// The PIDs checked here are Cage's own processes, which the same user can
+// always open for limited queries. Access denied means the PID was reused by
+// another account or a protected system process. Unknown failures stay
+// conservative.
 func processExists(pid int) bool {
 	return cage.ProcessMayBeRunning(pid)
 }
 func terminateLegacy(pid int) error {
 	return errors.New("Windows 不支持接管未验证的旧版后台")
 }
-func detachController(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW}
+func detachedProcessAttributes(breakaway bool, visibility windowVisibility) *syscall.SysProcAttr {
+	flags := uint32(windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW)
+	if breakaway {
+		flags |= windows.CREATE_BREAKAWAY_FROM_JOB
+	}
+	// CREATE_NO_WINDOW suppresses a console. HideWindow also hides the GUI
+	// on its first ShowWindow call, so only request it for background work.
+	return &syscall.SysProcAttr{HideWindow: visibility == windowHidden, CreationFlags: flags}
 }
+
+// CreateProcess fails with access denied when the caller's job does not
+// permit CREATE_BREAKAWAY_FROM_JOB.
+func breakawayRefused(err error) bool { return errors.Is(err, windows.ERROR_ACCESS_DENIED) }
 func sshExecutable() string {
 	exe, _ := os.Executable()
 	bundled := filepath.Join(filepath.Dir(exe), "runtime", "openssh", "ssh.exe")

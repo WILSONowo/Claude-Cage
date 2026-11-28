@@ -32,7 +32,7 @@ try {
   state.settings.keyboard = "native";
   Object.assign(state.status, { keyboard: "native", projects: [state.settings.workspace], environment_directory: state.settings.workspace });
   await page.reload();
-  await page.getByRole("heading", { name: "开始使用 Cage" }).waitFor();
+  await page.getByRole("heading", { name: "Claude Cage" }).waitFor();
   await page.getByRole("button", { name: "启动 Cage 环境", exact: true }).click();
   await page.getByRole("heading", { name: "新建对话", exact: true }).waitFor();
   await page.getByRole("button", { name: "添加项目", exact: true }).click();
@@ -40,8 +40,9 @@ try {
   const chooser = page.getByRole("region", { name: "云端文件夹" });
   await chooser.getByRole("button", { name: "research", exact: true }).click();
   await chooser.getByRole("button", { name: "选择此云端文件夹", exact: true }).click();
-  assert.equal(await page.getByLabel("新项目文件夹", { exact: true }).inputValue(), "/srv/projects/research");
-  await page.getByRole("dialog").getByRole("button", { name: "打开项目", exact: true }).click();
+  const createProject = page.getByRole("dialog", { name: "创建项目", exact: true });
+  await createProject.getByText("/srv/projects/research", { exact: true }).waitFor();
+  await createProject.getByRole("button", { name: "创建项目", exact: true }).click();
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   assert.equal(state.settings.workspace, "/srv/projects/research");
   assert.equal(directoryRequests, 2);
@@ -81,7 +82,8 @@ try {
   await page.route("**/api/input/files/desktop/requests", (route) => route.fulfill({ json: { uploads: [], downloads: [{ id: downloadID, name: "report.pdf", path: "/srv/cage/Downloads/report.pdf", state: "saved", target: "desktop" }] } }));
   await page.route("**/api/browser/files/saved", (route) => route.fulfill({ json: saved }));
   await page.reload();
-  await page.getByRole("button", { name: "下载文件", exact: true }).click();
+  await page.getByRole("button", { name: "打开浏览器", exact: true }).click();
+  await page.getByRole("button", { name: "浏览器下载", exact: true }).click();
   const downloads = page.getByRole("dialog", { name: "下载文件" });
   await downloads.getByText("已保存到云端", { exact: true }).waitFor();
   assert.equal(await downloads.getByRole("button", { name: "打开文件", exact: true }).count(), 0, "cloud path must not offer a local open action");

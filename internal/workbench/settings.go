@@ -37,25 +37,39 @@ func (g BrowserGraphics) validate() error {
 }
 
 type Preferences struct {
-	BrowserGraphics       BrowserGraphics `json:"browser_graphics"`
-	BalancedDisplay       bool            `json:"balanced_display"`
-	ProjectFileCache      bool            `json:"project_file_cache"`
-	MobileRelay           string          `json:"mobile_relay,omitempty"`
-	Workspace             string          `json:"workspace"`
-	BrowserHomeURL        string          `json:"browser_home_url"`
-	ClaudeTerminalCommand string          `json:"claude_terminal_command"`
-	Keyboard              string          `json:"keyboard"`
-	Clock12Hour           bool            `json:"clock_12_hour"`
-	AutoTimezone          bool            `json:"auto_timezone"`
-	AutoLanguage          bool            `json:"auto_language"`
+	BrowserGraphics      BrowserGraphics `json:"browser_graphics"`
+	ReuseClaudeLogin     bool            `json:"reuse_claude_login"`
+	TransferAllowUnclean bool            `json:"transfer_allow_unclean"`
+	BalancedDisplay      bool            `json:"balanced_display"`
+	ProjectFileCache     bool            `json:"project_file_cache"`
+	// HostTools lets Claude in the environment run commands on this computer.
+	HostTools bool `json:"host_tools,omitempty"`
+	// HostPluginsOff names the plugins the user turned off, separated by
+	// commas; "commands" is the built-in one. One string keeps preferences
+	// comparable.
+	HostPluginsOff        string `json:"host_plugins_off,omitempty"`
+	MobileRelay           string `json:"mobile_relay,omitempty"`
+	Workspace             string `json:"workspace"`
+	BrowserHomeURL        string `json:"browser_home_url"`
+	ClaudeTerminalCommand string `json:"claude_terminal_command"`
+	Keyboard              string `json:"keyboard"`
+	Clock12Hour           bool   `json:"clock_12_hour"`
+	AutoTimezone          bool   `json:"auto_timezone"`
+	AutoLanguage          bool   `json:"auto_language"`
 	// DebianMirror is the APT source policy for Debian guests, chosen in the
 	// install dialog after measuring the sources through the proxy. Empty
-	// keeps the guest default ("auto": official first).
+	// keeps the guest default ("auto": official first); "nju" or "ustc" puts
+	// that mirror first.
 	DebianMirror string `json:"debian_mirror,omitempty"`
 	// InstallTLS12Compat caps curl at TLS 1.2 during guest installation and
 	// tool downloads for proxies that drop curl's TLS 1.3 ClientHello. Off by
 	// default; does not affect normal browsing or API connections.
 	InstallTLS12Compat bool `json:"install_tls12_compat,omitempty"`
+	// TLSClientHelloSplit splits large (>1000 byte) TLS ClientHello records
+	// across two writes with a short gap on outbound proxy tunnels, keeping
+	// full TLS 1.3 / post-quantum handshakes intact for proxy chains that drop
+	// large initial writes with EOF. Off by default.
+	TLSClientHelloSplit bool `json:"tls_client_hello_split,omitempty"`
 	// LocationIPInfoFallback lets ipinfo.io receive the measured exit IP
 	// after the five default location providers all fail. Off by default; its
 	// answer counts at country level only.
@@ -134,6 +148,16 @@ func (s *Server) prepareEnvironment() error {
 		// A private legacy directory cannot remain an authorized project.
 		if _, err := validateWorkspace(p.Workspace, s.profile); err != nil {
 			p.Workspace = ""
+		}
+	}
+	if p.Workspace == "" {
+		if saved, err := s.readSharedProjects(); err == nil {
+			for _, candidate := range saved.Paths {
+				if valid, err := validateWorkspace(candidate, s.profile); err == nil {
+					p.Workspace = valid
+					break
+				}
+			}
 		}
 	}
 	if err := writePrivate(filepath.Join(s.profile, "workbench.json"), p); err != nil {
@@ -223,7 +247,7 @@ func proposedSettings(input Settings, old cage.Config, profile string) (cage.Con
 	if input.ExitPolicy == (cage.ExitPolicy{}) {
 		input.ExitPolicy = old.ExitPolicy
 	}
-	c := cage.Config{ProxyURL: old.ProxyURL, ProxyRevision: old.ProxyRevision, DNSURL: input.DNSURL, DNS: cage.NewDNSOptions(input.DNSFallbackURLs, input.DNSBootstrapURLs, input.DNSPublicFallback), Timezone: input.Timezone, Locale: input.Locale, BrowserLanguage: input.BrowserLanguage, ExitPolicy: input.ExitPolicy.Normalized()}
+	c := cage.Config{ProxyURL: old.ProxyURL, ProxyRevision: old.ProxyRevision, DNSURL: input.DNSURL, DNS: cage.NewDNSOptions(input.DNSFallbackURLs, input.DNSBootstrapURLs, input.DNSPublicFallback), TLSClientHelloSplit: input.TLSClientHelloSplit, Timezone: input.Timezone, Locale: input.Locale, BrowserLanguage: input.BrowserLanguage, ExitPolicy: input.ExitPolicy.Normalized()}
 	if err := c.Validate(); err != nil {
 		return c, input.Preferences, err
 	}
@@ -231,7 +255,7 @@ func proposedSettings(input Settings, old cage.Config, profile string) (cage.Con
 		return c, input.Preferences, errors.New("请选择 Mac 或原生 Linux 按键习惯")
 	}
 	if input.DebianMirror != "" && !cage.ValidDebianMirror(input.DebianMirror) {
-		return c, input.Preferences, errors.New("Debian 软件源只能选择官方优先、国内镜像优先或固定官方源")
+		return c, input.Preferences, errors.New("Debian 软件源只能选择官方源优先、指定国内镜像优先或固定官方源")
 	}
 	p := input.Preferences
 	if err := p.BrowserGraphics.validate(); err != nil {
@@ -259,6 +283,23 @@ func proposedSettings(input Settings, old cage.Config, profile string) (cage.Con
 	}
 	return c, p, nil
 }
+
+// mountableEnvironmentDir refuses an environment directory Lima cannot share
+// with the guest. The CLI refuses it too, but only when it starts the VM after
+// setup, and its reason never reaches the window. The directory follows the
+// configuration directory, so a Windows account name with a space is enough.
+func mountableEnvironmentDir(dir string) error {
+	why, bad := mounts.Unmountable(paths.Host(dir))
+	if !bad {
+		return nil
+	}
+	reason := "Lima 无法把它共享进环境（" + why + "）"
+	if strings.HasPrefix(why, "contains whitespace") {
+		reason = "路径含有空格，Lima 无法把它共享进环境"
+	}
+	return errors.New("Cage 的内部传输目录 " + dir + " " + reason + "。该目录位于 Cage 配置目录旁，用户目录含空格（例如 Windows 账户名含空格）时就会出现。请把 Cage 配置目录移到不含空格的路径后再启动，步骤见故障排查文档“用户目录含空格时环境无法启动”。")
+}
+
 func validateWorkspace(path, profile string) (string, error) {
 	home, _ := os.UserHomeDir()
 	if strings.HasPrefix(path, "~/") {
@@ -340,7 +381,7 @@ func probeLocation(ctx context.Context, c cage.Config, options exitpolicy.Lookup
 
 // All exit modes need country evidence. Manual locale settings only control
 // whether the observed timezone/language is applied to the environment.
-func probeEnvironmentLocation(ctx context.Context, c cage.Config, p Preferences) (Location, error) {
+var probeEnvironmentLocation = func(ctx context.Context, c cage.Config, p Preferences) (Location, error) {
 	return probeLocation(ctx, c, p.locationOptions())
 }
 

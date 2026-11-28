@@ -9,12 +9,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/sylvinus/agent-vm/internal/containerenv"
 	"github.com/sylvinus/agent-vm/internal/diagnostics"
 	"github.com/sylvinus/agent-vm/internal/guestos"
 	"github.com/sylvinus/agent-vm/internal/host"
 	"github.com/sylvinus/agent-vm/internal/hostimage"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/sylvinus/agent-vm/internal/usererror"
+	"github.com/sylvinus/agent-vm/internal/vmname"
 	"io"
 	"io/fs"
 	"log"
@@ -23,7 +27,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,69 +49,66 @@ type controlFile struct {
 	Controller ControllerIdentity `json:"controller"`
 }
 type Server struct {
-	monitorTimingMu         sync.Mutex
-	monitorTimingLogs       map[string]monitorTimingLog
-	desktopViews            displayViewDemand
-	desktopDisplayUpdate    func(bool) error
-	browserViews            displayViewDemand
-	desktopStatus           desktopStatusCache
-	agentNativeQueue        agentNativeQueue
-	macSetupProjectsChecked time.Time
-	macSetupProjectsAttempt time.Time
-
-	macProjectsRetryAt                               time.Time
-	macLoginLease                                    *macLoginLease
-	macosGuest                                       *guestos.MacOSProfile
-	screenSharing                                    macOSScreenSharing
-	macResources                                     macOSResourceObserver
-	windowsGuest                                     *guestos.WindowsProfile
-	windowsState                                     windowsGuestState
-	windowsProjectHistory                            map[string]string
+	shellLoginWatch                                  shellLoginWatchState
+	desktopCatalogRevision                           atomic.Uint64
+	desktopLoginWatch                                desktopWatchState
+	desktopAction                                    func(context.Context, string, claudeAccount, string) error
+	desktopViews                                     displayViewDemand
+	desktopDisplayUpdate                             func(bool) error
+	mobileDesktopGuestFiles                          func(context.Context, string, string, io.Reader, string) (map[string]any, error)
+	browserViews                                     displayViewDemand
+	desktopStatus                                    desktopStatusCache
+	agentNativeQueue                                 agentNativeQueue
 	clipboardFiles                                   map[string]clipboardFileSelection
 	clipboardRelease                                 func([]string)
 	clipboardCancel                                  context.CancelFunc
+	clipboardDone                                    chan struct{}
+	clipboardDesktop                                 string
 	clipboardGuestSession                            string
 	phones                                           mobilePairing
 	instanceID                                       string
 	clientOnly                                       bool
 	desktopEntry                                     bool
+	appUpdateConfigPath                              string
 	windowOwners                                     map[int]bool
 	remote                                           *remoteGateway
 	account                                          *localAccount
 	identity                                         ControllerIdentity
 	guestManifest                                    *cage.GuestManifest
 	guestUpdateRequired                              bool
-	guestUpdateGeneration                            uint64
 	guestUpdateError                                 string
 	storageRecoveryError                             string
 	closing                                          bool
 	shutdown                                         func()
 	claudeAccounts                                   claudeAccountManager
+	tokenUsage                                       tokenUsageManager
+	accountNetworks                                  accountNetworks
 	favoritesMu                                      sync.Mutex
 	diagnosticMu                                     sync.Mutex
 	diagnosticRateMu                                 sync.Mutex
 	diagnosticWindow                                 time.Time
 	diagnosticCount                                  int
+	guestThemeMu                                     sync.Mutex
 	tickets                                          map[string]time.Time
+	ticketScopes                                     map[string]ticketScope
 	browserControl                                   *browserClient
 	controlSession                                   guestSession
-	windowsBrowserControl                            *windowsBrowserClient
-	nativeDownloads                                  map[string]*nativeDownload
-	nativeDownloadSlots                              chan struct{}
-	nativeDownloadRevision                           uint64
-	windowsNetwork                                   *windowsHostNetwork
 	op                                               sync.Mutex
 	profile, configPath, exe, origin, token, session string
 	mu                                               sync.Mutex
 	preferences                                      Preferences
 	jobs                                             jobManager
+	desktopAppOps                                    desktopAppOpManager
+	desktopAppOpRunner                               func(context.Context, desktopAppTarget, string) error
 	desktopOnboardingUntil                           time.Time
+	desktopOnboardingReleased                        bool
 	ready                                            bool
 	location                                         *Location
 	exitProbeError                                   string
 	locationError                                    string
 	networkIntentError                               string
 	credentials                                      guestCredentials
+	desktopFileOwners                                map[string]string
 	terminals                                        terminalManager
 	notificationConfigPath                           string
 	notifications                                    notificationHub
@@ -114,32 +117,67 @@ type Server struct {
 	conversationDiscovered                           conversationDiscovery       // guarded by conversationMu
 	conversationViews                                map[string]conversationView // guarded by conversationMu
 	conversationGeneration                           atomic.Uint64
+	proxyStore                                       managedproxy.StoreReader // read-only monitor parses
+	monitorTimingMu                                  sync.Mutex
+	monitorTimingLogs                                map[string]monitorTimingLog
 	mobileConnectMu                                  sync.Mutex
 	audioClients                                     int
+	audioInputClients                                int
 	projectShares                                    map[string]*projectShare
-	projectErrors                                    []projectShareError
-	clientMounts                                     map[string]*guestClientMount
-	clientWorkspace                                  string
-	safety                                           safetyState
-	recovery                                         networkRecovery
-	locations                                        map[string]Location
-	monitorCancel                                    context.CancelFunc
-	networkMonitorDone                               chan struct{}
-	projectOperationWaiters                          int
-	monitorSafetyOp                                  sync.Mutex
-	safetyOp                                         sync.Mutex
-	networkPaused                                    bool
-	proxyStore                                       managedproxy.StoreReader
-	proxyNetworkRetry                                time.Time
-	proxyNetworkLost                                 bool
-	checkCancel                                      context.CancelFunc
-	lifeContext                                      context.Context
-	lifeCancel                                       context.CancelFunc
-	monitors                                         sync.WaitGroup
-	activities                                       sync.WaitGroup
-	closeOnce                                        sync.Once
-	closeErr                                         error
-	controlPublished                                 bool
+	hostCLIUses                                      map[*hostCLIUse]bool
+	hostCLIBrowser                                   hostCLIFocus
+	hostTools                                        *hostTools
+	hostToolsRemoved                                 bool
+	hostMarket                                       hostMarketCache
+	hostGrants                                       *hostGrants
+	hostGrantsOnce                                   sync.Once
+	remoteApprovals                                  remoteApprovalHub
+	clientBridge                                     serverClientPluginBridge
+	// pluginSettingsMu serializes reading and writing plugin-settings.json.
+	pluginSettingsMu sync.Mutex
+	// defaultPluginsMu serializes reading and writing default-plugins.json.
+	defaultPluginsMu sync.Mutex
+	// draftStoreOverride stands in for the guest extension-submissions folder in tests.
+	draftStoreOverride string
+	// tailnetTool stands in for the running Tailscale plugin in tests.
+	tailnetTool             func(context.Context, string, json.RawMessage) (*mcp.CallToolResult, error)
+	hostViewMu              sync.Mutex
+	hostViewKeyData         []byte
+	projectErrors           []projectShareError
+	clientMounts            map[string]*guestClientMount
+	clientWorkspace         string
+	safety                  safetyState
+	recovery                networkRecovery
+	locations               map[string]Location
+	monitorCancel           context.CancelFunc
+	networkMonitorDone      chan struct{}
+	projectOperationWaiters int
+	monitorSafetyOp         sync.Mutex
+	safetyOp                sync.Mutex
+	networkPaused           bool
+	proxyNetworkLost        bool
+	proxyNetworkRetry       time.Time
+	proxyInterfaceLost      bool
+	proxyInterfaceError     string
+	proxyBindingCheck       proxyBindingCheck
+	checkCancel             context.CancelFunc
+	lifeContext             context.Context
+	lifeCancel              context.CancelFunc
+	monitors                sync.WaitGroup
+	activities              sync.WaitGroup
+	closeOnce               sync.Once
+	closeErr                error
+	deviceReset             deviceResetHooks
+	abandonedVMState        func(context.Context, string) (bool, error)
+	controlPublished        bool
+
+	// guestUpdateGeneration changes whenever an attach, update or stop
+	// decides guestUpdateRequired, so a slower version query cannot
+	// overwrite a newer decision.
+	guestUpdateGeneration uint64
+
+	// projectPluginRestarts runs one project switch's plugin restarts at a time.
+	projectPluginRestarts sync.Mutex
 }
 
 func randomToken() string {
@@ -205,6 +243,10 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 	s := &Server{profile: profile, configPath: configPath, exe: exe, clientOnly: clientOnly, origin: fmt.Sprintf("http://localhost:%d", port), token: randomToken(), session: randomToken(), preferences: Preferences{Keyboard: defaultKeyboard(), AutoTimezone: true, AutoLanguage: true, BalancedDisplay: true, ProjectFileCache: true}}
 	s.notificationConfigPath = fullConfigPath
 	s.desktopEntry = fullConfigPath != ""
+	s.appUpdateConfigPath = configPath
+	if fullConfigPath != "" {
+		s.appUpdateConfigPath = fullConfigPath
+	}
 	workload := !s.desktopEntry && !clientOnly
 	if s.desktopEntry {
 		if err = importDesktopConnections(filepath.Dir(fullConfigPath), profile); err != nil {
@@ -218,28 +260,8 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 	defer s.remote.close()
 	if workload {
 		s.jobs.loadHistory(profile)
-		if err = guestos.RecoverWindowsStorage(context.Background(), profile); err != nil {
+		if err = cage.RecoverStorage(context.Background(), profile, nil); err != nil {
 			s.failStorageRecovery(err)
-		}
-		s.macosGuest, err = guestos.LoadMacOSProfile(profile)
-		if err != nil {
-			return err
-		}
-		s.windowsGuest, err = guestos.LoadWindowsProfile(profile)
-		if err != nil {
-			return err
-		}
-		if s.macosGuest != nil && s.windowsGuest != nil {
-			return errors.New("一个配置只能绑定一个客机系统")
-		}
-		if s.windowsGuest != nil {
-			pending, err := guestos.WindowsCloneCleanupPending(profile)
-			if err != nil {
-				return err
-			}
-			if pending {
-				s.windowsGuest = nil
-			}
 		}
 		s.instanceID, err = ensureRemoteInstance(profile)
 		if err != nil {
@@ -260,10 +282,7 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 		}
 		if !s.storageRecoveryStatus().Required {
 			if err = s.prepareEnvironment(); err != nil {
-				if s.windowsGuest == nil {
-					return err
-				}
-				s.failStorageRecovery(err)
+				return err
 			}
 		}
 		// Invalid intent keeps the gate paused and its error visible in status.
@@ -276,13 +295,23 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 				return err
 			}
 		}
+		s.ensureDefaultPlugins()
+		if e := s.retireLocalProxyCore(); e != nil {
+			// Revoke the gate even if the old process cannot be stopped.
+			// Keep the workbench available for importing its replacement.
+			s.safety.monitorError = "旧代理核心尚未停止，请迁移到远程节点后重新应用；外网保持关闭"
+			diagnostics.Log("error", "proxy", "停止旧代理核心失败："+e.Error())
+		}
+		go func() {
+			if e := managedproxy.SweepPreflight(profile); e != nil {
+				diagnostics.Log("warn", "proxy", "清理遗留候选代理失败："+e.Error())
+			}
+		}()
 		// A previously running VM cannot keep an unmanaged endpoint online.
-		if s.macosGuest != nil {
-			_ = s.closeProxyGate("控制服务已重新连接，外网等待重新检查")
-		} else if cfg, e := loadConfig(configPath); s.windowsGuest == nil && (e != nil || cfg.RequireManagedProxy(profile) != nil) {
+		if cfg, e := loadConfig(configPath); e != nil || cfg.RequireManagedProxy(profile) != nil {
 			_ = s.closeProxyGate("尚未配置有效节点，外网保持关闭")
 		}
-		if s.networkPaused && s.windowsGuest == nil {
+		if s.networkPaused {
 			_ = s.closeProxyGate("网络保持暂停，请手动恢复后再联网")
 		}
 		s.startMonitors()
@@ -354,10 +383,33 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/mobile/device", s.reportPhoneDevice)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { jsonReply(w, map[string]bool{"ready": true}) })
 	mux.HandleFunc("POST /api/launch", func(w http.ResponseWriter, r *http.Request) {
-		if !s.launcherAuthenticated(w, r) {
+		var input struct {
+			Token         string `json:"token"`
+			RemoteDesktop bool   `json:"remote_desktop,omitempty"`
+			TrustedView   bool   `json:"trusted_view,omitempty"`
+		}
+		if !readJSON(w, r, &input) {
 			return
 		}
-		jsonReply(w, launchResponse{ConfigPath: s.configPath, ClientOnly: s.clientOnly, DesktopGateway: s.desktopEntry, URL: s.origin + "/?launch=" + randomToken()[:8] + "#" + s.issueTicket(), Controller: s.identity})
+		if !equalSecret(input.Token, s.token) {
+			http.Error(w, "Launcher refused", http.StatusUnauthorized)
+			return
+		}
+		// Only the desktop entry hands its window the trusted-view proof. A
+		// workload controller keeps that proof in launcher cookie jars.
+		if input.TrustedView && (!s.desktopEntry || input.RemoteDesktop) {
+			http.Error(w, "Launcher refused", http.StatusBadRequest)
+			return
+		}
+		scope := ticketPlain
+		switch {
+		case input.RemoteDesktop:
+			scope = ticketRemoteDesktop
+		case input.TrustedView:
+			scope = ticketTrustedView
+		}
+		ticket := s.issueScopedTicket(scope)
+		jsonReply(w, launchResponse{ConfigPath: s.configPath, ClientOnly: s.clientOnly, DesktopGateway: s.desktopEntry, SessionID: desktopSessionID(), URL: s.origin + "/?launch=" + randomToken()[:8] + "#" + ticket, Controller: s.identity})
 	})
 	if s.desktopEntry || s.clientOnly {
 		mux.HandleFunc("POST /api/handoff", s.handoffEntry)
@@ -376,15 +428,23 @@ func (s *Server) handler() http.Handler {
 		if !readJSON(w, r, &v) {
 			return
 		}
-		if !s.consumeTicket(v.Token) {
+		scope, ok := s.consumeScopedTicket(v.Token)
+		if !ok {
 			http.Error(w, "访问凭证无效，请从 Cage 应用重新打开。", http.StatusUnauthorized)
 			return
 		}
 		http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: s.session, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 86400 * 30})
+		switch scope {
+		case ticketRemoteDesktop:
+			http.SetCookie(w, &http.Cookie{Name: s.cookieName() + "-remote-desktop", Value: remoteDesktopProof(s.token), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 86400 * 30})
+		case ticketTrustedView:
+			http.SetCookie(w, &http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 86400 * 30})
+		}
 		jsonReply(w, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("GET /api/jobs/history", func(w http.ResponseWriter, r *http.Request) { jsonReply(w, s.jobs.recent()) })
+	mux.HandleFunc("GET /api/host-cli", s.hostCLI)
 	mux.HandleFunc("GET /api/environment/initialization", s.initialization)
 	mux.HandleFunc("POST /api/environment/initialization", s.initialization)
 	mux.HandleFunc("GET /api/remote/manifest", s.remoteManifest)
@@ -395,28 +455,48 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/diagnostics/export", s.diagnosticExport)
 	mux.HandleFunc("GET /api/claude-accounts", s.listClaudeAccounts)
 	mux.HandleFunc("POST /api/claude-accounts", s.mutateClaudeAccounts)
+	mux.HandleFunc("GET /api/token-usage", s.getTokenUsage)
+	mux.HandleFunc("POST /api/token-usage", s.mutateTokenUsage)
 	mux.HandleFunc("GET /api/vault", s.vaultList)
 	mux.HandleFunc("POST /api/vault", s.vaultMutation)
 	mux.HandleFunc("POST /api/vault/browser", s.vaultBrowser)
 	mux.HandleFunc("GET /api/account", s.accountStatus)
 	mux.HandleFunc("POST /api/account/{action}", s.accountAction)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
+	mux.HandleFunc("GET /api/host-tools", s.getHostTools)
+	mux.HandleFunc("POST /api/host-tools", s.setHostTools)
+	mux.HandleFunc("POST /api/host-tools/call", s.callHostTool)
+	mux.HandleFunc("GET /api/host-tools/market", s.getHostMarket)
+	mux.HandleFunc("GET /api/host-tools/drafts", s.getHostPluginDrafts)
+	mux.HandleFunc("GET /api/host-tools/drafts/file", s.getHostPluginDraftFile)
+	mux.HandleFunc("POST /api/host-tools/drafts/install", s.installHostPluginDraft)
+	mux.HandleFunc("POST /api/host-tools/drafts/discard", s.discardHostPluginDraft)
+	mux.HandleFunc("GET /api/host-tools/sync", s.getHostPluginSync)
+	mux.HandleFunc("POST /api/host-tools/sync", s.syncHostPlugin)
+	mux.HandleFunc("POST /api/host-tools/approvals/channel", s.remoteApprovalChannel)
+	mux.HandleFunc("POST /api/host-tools/client-bridge", s.remoteClientPluginBridge)
+	mux.HandleFunc("GET "+hostPluginIconPath, s.hostPluginIcon)
+	mux.HandleFunc("GET /api/client/about", s.appAbout)
+	mux.HandleFunc("POST /api/client/about", s.appAbout)
+	mux.HandleFunc("GET /api/client/language", s.interfaceLanguage)
+	mux.HandleFunc("POST /api/client/language", s.interfaceLanguage)
 	mux.HandleFunc("GET /api/client/notifications", s.notificationPreferences)
 	mux.HandleFunc("POST /api/client/notifications", s.notificationPreferences)
 	mux.HandleFunc("GET /api/notifications/events", s.notificationEvents)
 	mux.HandleFunc("POST /api/projects/open", s.openProject)
+	mux.HandleFunc("POST /api/projects/save", s.saveProject)
 	mux.HandleFunc("POST /api/projects/remove", s.removeProject)
 	mux.HandleFunc("POST /api/projects/refresh", s.refreshProjectFiles)
 	mux.HandleFunc("POST /api/projects/client-share", s.guestClientShare)
 	mux.HandleFunc("GET /api/projects/client-share", s.guestClientShare)
 	mux.HandleFunc("GET /api/environment/versions", s.environmentVersions)
+	mux.HandleFunc("POST /api/environment/device-check", s.deviceCheck)
+	mux.HandleFunc("GET /api/environment/guest-profile", s.guestProfileOptions)
+	mux.HandleFunc("POST /api/environment/guest-profile/preview", s.guestProfileOptions)
 	s.registerCacheMaintenance(mux)
+	s.registerDeviceReset(mux)
 	mux.HandleFunc("GET /api/environment/guest-systems", s.guestInstallation)
-	mux.HandleFunc("GET /api/environment/guest-systems/clone", s.hostClone)
 	mux.HandleFunc("DELETE /api/environment/guest-systems", s.guestInstallation)
-	mux.HandleFunc("POST /api/environment/guest-systems/activate", s.guestInstallation)
-	mux.HandleFunc("GET /api/macos/install-recovery", s.macOSInstallRecovery)
-	mux.HandleFunc("POST /api/macos/install-recovery", s.macOSInstallRecovery)
 	mux.HandleFunc("GET /api/environment/storage", s.environmentStorage)
 	mux.HandleFunc("POST /api/environment/storage", s.environmentStorage)
 	mux.HandleFunc("POST /api/environment/storage/recover", s.recoverEnvironmentStorage)
@@ -424,17 +504,16 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/environment/resources", s.applyResources)
 	mux.HandleFunc("POST /api/environment/update", s.updateEnvironment)
 	mux.HandleFunc("POST /api/environment/tools", s.updateEnvironmentTools)
-	mux.HandleFunc("GET /api/host/git", s.hostGit)
-	mux.HandleFunc("POST /api/host/git", s.enableHostGit)
 	mux.HandleFunc("GET /api/host/debian-mirrors", s.hostDebianMirrors)
 	mux.HandleFunc("POST /api/host/debian-mirrors", s.chooseDebianMirror)
-	mux.HandleFunc("POST /api/environment/macos-screen-sharing", s.openMacOSScreenSharing)
 	mux.HandleFunc("GET /api/appearance", s.getAppearance)
 	mux.HandleFunc("GET /api/favorites", s.serveFavorites)
 	mux.HandleFunc("POST /api/favorites", s.serveFavorites)
 	mux.HandleFunc("POST /api/appearance", s.saveAppearance)
 	mux.HandleFunc("GET /api/appearance/codex", s.codexAppearance)
+	mux.HandleFunc("POST /api/appearance/guest-theme", s.syncGuestAppearance)
 	mux.HandleFunc("POST /api/settings/probe", s.probe)
+	mux.HandleFunc("POST /api/settings/dns-check", s.checkDNS)
 	mux.HandleFunc("GET /api/proxy", s.proxyStatus)
 	mux.HandleFunc("GET /api/proxy/local-configs", s.proxyLocalConfigs)
 	mux.HandleFunc("POST /api/proxy/delay", s.proxyDelay)
@@ -478,31 +557,28 @@ func (s *Server) handler() http.Handler {
 			http.Error(w, "环境尚未就绪", 409)
 			return
 		}
-		// A Windows guest's browser takes the viewer's density with each size;
-		// one that predates it answers without a density and keeps its own.
-		// A Linux guest scrolls its page by the viewer's distance, outside the
-		// display stream. The native guests negotiate it inside theirs.
-		jsonReply(w, map[string]any{"password": s.credentials.VNCPassword, "display_scale": s.credentials.DisplayScale, "dynamic_scale": s.credentials.DynamicScale || s.windowsGuest != nil, "pixel_wheel": s.macosGuest == nil && s.windowsGuest == nil})
+		// The guest scrolls its page by the viewer's distance, outside the
+		// display stream.
+		jsonReply(w, map[string]any{"password": s.credentials.VNCPassword, "display_scale": s.credentials.DisplayScale, "dynamic_scale": s.credentials.DynamicScale, "pixel_wheel": true})
 	})
 	mux.HandleFunc("GET /api/vnc", s.vnc)
+	mux.HandleFunc("GET /api/desktop-instances", s.desktopCatalog)
+	mux.HandleFunc("POST /api/desktop-instances", s.newAccountDesktop)
+	mux.HandleFunc("DELETE /api/desktop-instances/{id}", s.deleteAccountDesktop)
+	mux.HandleFunc("POST /api/desktop-instances/{id}/metadata", s.updateAccountDesktopMetadata)
+	mux.HandleFunc("GET /api/desktop-instances/{id}/{action}", s.accountDesktop)
+	mux.HandleFunc("POST /api/desktop-instances/{id}/{action}", s.accountDesktop)
+	mux.HandleFunc("GET /api/desktop-apps/{plugin}/{app}/{action}", s.desktopApp)
+	mux.HandleFunc("POST /api/desktop-apps/{plugin}/{app}/{action}", s.desktopApp)
 	mux.HandleFunc("GET /api/claude-desktop", s.claudeDesktopStatus)
 	mux.HandleFunc("GET /api/claude-desktop/vnc-credentials", s.claudeDesktopCredentials)
 	mux.HandleFunc("GET /api/claude-desktop/vnc", s.claudeDesktopVNC)
 	mux.HandleFunc("POST /api/claude-desktop/resize", s.claudeDesktopResize)
 	mux.HandleFunc("POST /api/claude-desktop/{action}", s.claudeDesktopAction)
-	if s.macosGuest != nil {
-		mux.HandleFunc("POST /api/macos/first-setup", s.macOSLoginWindow)
-		mux.HandleFunc("POST /api/macos/login", s.macOSLoginWindow)
-		mux.HandleFunc("POST /api/macos/maintenance", s.macOSLoginWindow)
-		s.registerMacOSClaudeRoutes(mux)
-		s.registerMacOSBrowserRoutes(mux)
-		mux.HandleFunc("POST /api/macos/project-approval", s.macOSProjectApproval)
-		mux.HandleFunc("POST /api/macos/exit-policy", s.bindMacOSExit)
-	}
 	mux.HandleFunc("GET /api/terminals", s.listTerminals)
 	mux.HandleFunc("GET /api/audio", s.audio)
+	mux.HandleFunc("GET /api/audio/input", s.audioInput)
 	mux.HandleFunc("GET /api/clipboard", s.sharedClipboard)
-	mux.HandleFunc("POST /api/clipboard/copy", s.clipboardCopy)
 	mux.HandleFunc("POST /api/clipboard/files", s.clipboardArchive)
 	mux.HandleFunc("GET /api/clipboard/files/{id}", s.clipboardArchive)
 	mux.HandleFunc("DELETE /api/clipboard/files/{id}", s.clipboardArchive)
@@ -523,12 +599,21 @@ func (s *Server) handler() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://"+origin.Host+"; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://"+origin.Host+"; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; object-src 'none'; frame-src "+s.origin+hostViewPrefix+"; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		if (r.Method != "GET" && r.Method != "HEAD") || strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			if r.Header.Get("Origin") != s.origin {
 				http.Error(w, "Origin refused", 403)
 				return
 			}
+		}
+		// A plugin's page belongs to the currently selected workload (local or
+		// sandbox-proxied from the active remote host), and sets its own headers.
+		if strings.HasPrefix(r.URL.Path, hostViewPrefix) {
+			if s.routeRemotePluginView(w, r) {
+				return
+			}
+			s.servePluginView(w, r)
+			return
 		}
 		// Launcher-token routes are handled only by this listener, never by a
 		// selected workload. They perform their own authentication.
@@ -551,20 +636,15 @@ func (s *Server) handler() http.Handler {
 				return
 			}
 		}
-		if r.URL.Path == "/api/client/notifications" {
+		// Shell preferences and metadata belong to this computer, even while an
+		// SSH workload is selected. They use local session authentication.
+		if r.URL.Path == "/api/client/about" || r.URL.Path == "/api/client/language" || r.URL.Path == "/api/client/notifications" {
 			mux.ServeHTTP(w, r)
 			return
 		}
-		if s.macosGuest == nil && !s.desktopEntry && !s.clientOnly && strings.HasPrefix(r.URL.Path, "/api/") {
-			pending, err := guestos.LoadInstallation(s.profile)
-			if err != nil {
-				if !macOSInstallRecoveryRoute(r.Method, r.URL.Path) {
-					http.Error(w, "安装记录无法读取，请保留现有数据", http.StatusConflict)
-					return
-				}
-			}
-			if pending != nil && pending.System == guestos.MacOS && !macOSInstallRecoveryRoute(r.Method, r.URL.Path) {
-				http.Error(w, "macOS 客机尚未完成安装", http.StatusConflict)
+		if !s.desktopEntry && !s.clientOnly && strings.HasPrefix(r.URL.Path, "/api/") {
+			if _, err := guestos.LoadInstallation(s.profile); err != nil {
+				http.Error(w, "安装记录无法读取，请保留现有数据", http.StatusConflict)
 				return
 			}
 		}
@@ -572,15 +652,12 @@ func (s *Server) handler() http.Handler {
 			mux.ServeHTTP(w, r)
 			return
 		}
-		if s.windowsGuest != nil && !windowsWorkbenchRoute(r.URL.Path) {
-			s.windowsUnavailable(w)
-			return
-		}
-		if s.macosGuest != nil && (!macOSWorkbenchRoute(r.URL.Path) || s.macSetupPending() && !macOSSetupRoute(r.URL.Path)) {
-			http.Error(w, "此功能尚未接入 macOS 客机", http.StatusConflict)
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/api/mobile/") {
+		if r.URL.Path == "/api/host-cli" {
+			if s.desktopEntry || s.clientOnly || !equalSecret(r.Header.Get(hostCLIHeader), hostCLIProof(s.token)) {
+				http.Error(w, "Local CLI authentication required", http.StatusForbidden)
+				return
+			}
+		} else if strings.HasPrefix(r.URL.Path, "/api/mobile/") {
 			// Device trust is scoped to this host. Never forward a paired phone
 			// into a different host selected by the desktop SSH client.
 			if s.desktopEntry && !s.clientOnly && s.remote != nil && s.remote.desktop != nil && r.Header.Get(connectionHeader) != "" {
@@ -594,7 +671,7 @@ func (s *Server) handler() http.Handler {
 				http.Error(w, "请连接运行 Cage 环境的主机", http.StatusConflict)
 				return
 			}
-		} else if s.macosGuest == nil && s.windowsGuest == nil && s.routeRemote(w, r) {
+		} else if s.routeRemote(w, r) {
 			return
 		}
 		ctx, finish, err := s.beginActivity(r.Context())
@@ -608,10 +685,6 @@ func (s *Server) handler() http.Handler {
 		bootstrapRoute := r.URL.Path == "/api/session" || r.URL.Path == "/api/launch" || r.URL.Path == "/api/handoff" || r.URL.Path == "/api/remote/manifest"
 		trustedDesktop := s.hasTrustedView(r)
 		phoneRoom := s.pairedPhoneRoom(r)
-		if (s.windowsGuest != nil || s.macosGuest != nil) && strings.HasPrefix(r.URL.Path, "/api/") && !bootstrapRoute && !trustedDesktop && phoneRoom == nil {
-			http.Error(w, "请通过本机 Cage 窗口或当前配对手机打开客机", http.StatusForbidden)
-			return
-		}
 		if strings.HasPrefix(r.URL.Path, "/api/") && !accountRoute && !bootstrapRoute && !strings.HasPrefix(r.URL.Path, "/api/diagnostics") && !(r.Method == "GET" && r.URL.Path == "/api/appearance") {
 			epoch, access := s.account.accessStateFor(trustedDesktop, phoneRoom != nil)
 			if access != accountAccessGranted {
@@ -620,6 +693,7 @@ func (s *Server) handler() http.Handler {
 					http.Error(w, s.account.desktopOnlyMobileMessage(), http.StatusLocked)
 					return
 				}
+				s.account.markMissingAccount(w)
 				http.Error(w, "Cage 已锁定，请先登录", http.StatusLocked)
 				return
 			}
@@ -653,7 +727,9 @@ func (s *Server) handler() http.Handler {
 				return
 			}
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if r.Method != "GET" && r.Method != "HEAD" {
+			// Writes may change session records; do not reuse a discovery
+			// made before or during them.
 			s.invalidateConversationDiscovery()
 			defer s.invalidateConversationDiscovery()
 		}
@@ -672,19 +748,83 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any, limits ...int64) bo
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
-		http.Error(w, "请求格式无效", 400)
+		http.Error(w, jsonRequestError(err), 400)
 		return false
 	}
 	var extra any
 	if d.Decode(&extra) != io.EOF {
-		http.Error(w, "请求格式无效", 400)
+		http.Error(w, "请求格式无效：请求体只能包含一个 JSON 值", 400)
 		return false
 	}
 	return true
 }
+
+// jsonRequestError names the offending field, never its value, so API and
+// Agent callers can correct a request.
+func jsonRequestError(err error) string {
+	const invalid = "请求格式无效"
+	var tooLarge *http.MaxBytesError
+	var typeErr *json.UnmarshalTypeError
+	var syntaxErr *json.SyntaxError
+	switch {
+	case errors.As(err, &tooLarge):
+		return fmt.Sprintf("%s：请求体超过 %d 字节", invalid, tooLarge.Limit)
+	case errors.As(err, &typeErr) && typeErr.Field != "":
+		return fmt.Sprintf("%s：字段 %s 应为%s", invalid, quoteJSONField(typeErr.Field), jsonKind(typeErr.Type))
+	case errors.As(err, &typeErr):
+		return invalid + "：请求体应为 JSON " + jsonKind(typeErr.Type)
+	case errors.As(err, &syntaxErr), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return invalid + "：不是完整的 JSON"
+	}
+	// encoding/json reports unknown fields only as text.
+	if quoted, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+		if field, e := strconv.Unquote(quoted); e == nil {
+			return fmt.Sprintf("%s：不支持字段 %s", invalid, quoteJSONField(field))
+		}
+	}
+	return invalid
+}
+
+func quoteJSONField(field string) string {
+	if r := []rune(field); len(r) > 64 {
+		field = string(r[:64]) + "…"
+	}
+	return strconv.Quote(field)
+}
+
+func jsonKind(t reflect.Type) string {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil {
+		return "其他类型"
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return "字符串"
+	case reflect.Bool:
+		return "布尔值"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
+		return "数字"
+	case reflect.Slice, reflect.Array:
+		return "数组"
+	case reflect.Map, reflect.Struct:
+		return "对象"
+	}
+	return "其他类型"
+}
+
+// Encode before writing, so a value JSON cannot represent becomes an error
+// response instead of an empty 200 that clients read as non-JSON output.
 func jsonReply(w http.ResponseWriter, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		diagnostics.Log("error", "api", "encode reply: "+err.Error())
+		http.Error(w, "响应编码失败", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(append(data, '\n'))
 }
 func requestError(w http.ResponseWriter, err error) {
 	diagnostics.Log("error", "api", fmt.Sprintf("%v; cause=%v", err, errors.Unwrap(err)))
@@ -694,12 +834,24 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if requestInitiator(r) == jobInitiatorSetup {
 		s.touchDesktopOnboarding()
 	}
-	if s.windowsGuest != nil && !s.storageRecoveryStatus().Required {
-		s.refreshWindowsComponents()
+	if r.URL.Query().Get("view") == "runtime" {
+		running := s.vmRunning()
+		s.mu.Lock()
+		open := s.networkOpenLocked(time.Now())
+		state := hostCLIStatus{Ready: s.ready, Running: running, NetworkOpen: &open, NetworkPaused: s.networkPaused, Job: s.jobs.snapshot()}
+		s.mu.Unlock()
+		state.Job.Log = ""
+		jsonReply(w, state)
+		return
 	}
 	projects, err := s.projectPaths()
 	if err != nil {
 		requestError(w, errors.New("无法读取项目列表，请检查项目配置"))
+		return
+	}
+	groups, err := s.projectGroups()
+	if err != nil {
+		requestError(w, err)
 		return
 	}
 	running := s.vmRunning()
@@ -714,26 +866,24 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		projectError = "当前本机项目已断开，请重新共享或选择其他项目。"
 	}
 	view := map[string]any{
-		"has_job_history": s.jobs.hasHistory(),
-		"projects":        projects, "ready": s.ready, "vm_running": running,
+		"has_job_history":            s.jobs.hasHistory(),
+		"account_desktops_supported": s.accountDesktopsSupported(),
+		"desktop_catalog_revision":   s.desktopCatalogRevision.Load(),
+		"projects":                   projects, "project_groups": groups, "ready": s.ready, "vm_running": running,
 		"workspace": s.workspaceLocked(), "environment_directory": s.environmentDir(),
 		"environment_identity_directory": cage.EnvironmentIdentityDir(s.profile),
 		"local_vm_storage":               s.localVMStorage(), "project_error": projectError, "project_errors": s.projectErrors,
 		"storage_recovery": s.storageRecoveryStatusLocked(),
 		"keyboard":         s.preferences.Keyboard, "auto_timezone": s.preferences.AutoTimezone, "job": s.jobs.snapshot(),
 		"location": s.location, "network_error": s.currentNetworkErrorLocked(), "can_restore": e == nil,
+		"network_paused": s.networkPaused, "network_open": s.networkOpenLocked(time.Now()),
 		"safety": s.safety, "environment_update_required": s.guestUpdateRequired, "environment_update_error": s.guestUpdateError,
+		"abandoned_guests": s.abandonedGuestList(), "abandoned_environment": s.abandonedEnvironmentSystem(),
 	}
-	if s.windowsGuest != nil {
-		view["guest_system"] = guestos.Windows11
-		view["guest_capabilities"] = s.windowsCapabilitiesLocked()
-		view["location"] = nil
-		if s.safety.Gate == nil && view["network_error"] == "" {
-			view["network_error"] = "Windows 客机网络组件尚未连接，外网保持关闭"
-		}
-	} else if s.macosGuest != nil {
-		view["guest_system"] = guestos.MacOS
-	} else if system, err := s.installedLinuxSystem(); err != nil {
+	if time.Now().Before(s.hostCLIBrowser.until) {
+		view["host_cli_browser"] = s.hostCLIBrowser
+	}
+	if system, err := s.installedLinuxSystem(); err != nil {
 		view["guest_system_error"] = err.Error()
 	} else if system != guestos.Debian13 {
 		view["guest_system"] = system
@@ -761,16 +911,19 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 		Settings
 		SaveStaticDraft bool `json:"save_static_draft"`
 	}
-
 	// Older clients omit preferences introduced after their release.
 	s.mu.Lock()
 	input.MobileRelay = s.preferences.MobileRelay
 	input.BalancedDisplay = s.preferences.BalancedDisplay
 	input.BrowserGraphics = s.preferences.BrowserGraphics
 	input.ProjectFileCache = s.preferences.ProjectFileCache
+	input.ReuseClaudeLogin = s.preferences.ReuseClaudeLogin
+	input.TransferAllowUnclean = s.preferences.TransferAllowUnclean
+	hostTools, hostPluginsOff := s.preferences.HostTools, s.preferences.HostPluginsOff
 	input.Clock12Hour = s.preferences.Clock12Hour
 	input.BrowserHomeURL = browserHomeURL(s.preferences)
 	input.InstallTLS12Compat = s.preferences.InstallTLS12Compat
+	input.TLSClientHelloSplit = s.preferences.TLSClientHelloSplit
 	input.LocationIPInfoFallback = s.preferences.LocationIPInfoFallback
 	s.mu.Unlock()
 	// Clients predating the DNS options keep the saved ones.
@@ -779,10 +932,12 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 		input.DNSPublicFallback = current.DNS.PublicFallback
 		input.DNSBootstrapURLs = current.DNS.BootstrapURLs()
 	}
-
 	if !readJSON(w, r, &input) {
 		return savedProfile{}, false, false
 	}
+	// The tools that act on this computer have their own route, open only to
+	// this computer's window; saving settings never changes them.
+	input.HostTools, input.HostPluginsOff = hostTools, hostPluginsOff
 	old, err := loadConfig(s.configPath)
 	if err != nil {
 		requestError(w, err)
@@ -795,7 +950,10 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	}
 	return savedProfile{c, p}, input.SaveStaticDraft, true
 }
-func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
+
+var checkDNSFunc = cage.CheckDNS
+
+func (s *Server) checkDNS(w http.ResponseWriter, r *http.Request) {
 	v, ok := s.proposed(w, r)
 	if !ok {
 		return
@@ -804,10 +962,50 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
-	loc, err := probeLocation(r.Context(), v.Config, v.Preferences.locationOptions())
-	if finishErr := s.finishLocationProbe(v.Config, loc, err); finishErr != nil {
-		requestError(w, finishErr)
+	result, err := checkDNSFunc(r.Context(), v.Config)
+	if err != nil {
+		requestError(w, err)
 		return
+	}
+	jsonReply(w, result)
+}
+
+func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
+	v, ok := s.proposed(w, r)
+	if !ok {
+		return
+	}
+	p, err := managedproxy.Applied(s.profile, v.Config.ProxyURL, v.Config.ProxyRevision)
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	old, err := loadConfig(s.configPath)
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	if !needsBootstrapPreflight(old, v.Config, p) {
+		if !s.vmRunning() {
+			checkCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			ready := proxyInterfaceCoreRunning(checkCtx, s.profile, p)
+			cancel()
+			if !ready {
+				requestError(w, usererror.New("验证代理出口", proxyNotReadyReason, "请先启动环境", nil))
+				return
+			}
+		}
+		if err := s.ensureProxyInterfaceBeforeUse(r.Context()); err != nil {
+			requestError(w, err)
+			return
+		}
+	}
+	loc, usedPreflight, err := s.probeCandidateLocation(r.Context(), old, v.Config, v.Preferences)
+	if !usedPreflight {
+		if finishErr := s.finishLocationProbe(v.Config, loc, err); finishErr != nil {
+			requestError(w, finishErr)
+			return
+		}
 	}
 	if err != nil {
 		requestError(w, err)
@@ -816,7 +1014,7 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, loc)
 }
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
-	v, saveDraft, ok := s.proposedWithOptions(w, r)
+	v, saveStaticDraft, ok := s.proposedWithOptions(w, r)
 	if !ok {
 		return
 	}
@@ -828,11 +1026,11 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	if err == nil && old == v.Config && previous.AutoTimezone == v.Preferences.AutoTimezone && previous.AutoLanguage == v.Preferences.AutoLanguage && previous.Workspace != v.Preferences.Workspace {
 		kind = "project"
 	}
-	s.launch(w, kind, func() error {
+	s.launchRequest(w, r, kind, func() error {
 		s.mu.Lock()
 		v.Preferences.BrowserHomeURL = s.preferences.BrowserHomeURL
 		s.mu.Unlock()
-		return s.applyWithOptions(v, true, saveDraft)
+		return s.applyWithOptions(v, true, saveStaticDraft)
 	})
 }
 func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
@@ -843,10 +1041,14 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if v.Config.DNS, e = cage.LoadDNSOptionsFile(filepath.Join(s.profile, previousDNSFile)); e != nil {
-		requestError(w, e)
+		requestError(w, errors.New("没有可恢复的配置"))
 		return
 	}
-	s.launch(w, "restore", func() error {
+	// The saved configuration does not carry this switch; the preferences
+	// saved with it do. Without it a restored switch is written back while
+	// the environment keeps running with the other setting.
+	v.Config.TLSClientHelloSplit = v.Preferences.TLSClientHelloSplit
+	s.launchRequest(w, r, "restore", func() error {
 		if err := s.apply(v, false); err != nil {
 			return err
 		}
@@ -855,48 +1057,43 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	if requestInitiator(r) == jobInitiatorAgent && s.desktopOnboardingActive() {
-		http.Error(w, "桌面端正在进行首次引导，请先在 Cage 窗口完成或关闭引导后再启动环境", http.StatusConflict)
+		http.Error(w, "桌面端正在进行首次引导，请先在 Cage 窗口完成引导；如需由 Agent 继续，请先调用 initialization.set 并传入 {\"action\":\"release\"}", http.StatusConflict)
 		return
 	}
-
-	var input guestInstallRequest
-	if r.ContentLength != 0 && !readJSON(w, r, &input) {
+	var request struct {
+		guestInstallRequest
+		// SetAsideAbandoned moves an environment of a no longer supported
+		// system aside, unchanged, before a Debian environment is created.
+		SetAsideAbandoned bool   `json:"set_aside_abandoned"`
+		ResetDiskToken    string `json:"reset_disk_token"`
+	}
+	if r.ContentLength != 0 && !readJSON(w, r, &request) {
 		return
 	}
-	if s.windowsGuest != nil {
-		if input.System != "" && input.System != guestos.Windows11 {
-			http.Error(w, "此配置已绑定 Windows 客机", http.StatusConflict)
+	input := request.guestInstallRequest
+	rebuild := request.ResetDiskToken != ""
+	if rebuild {
+		if !s.hasTrustedView(r) || requestConnection(r) != "local" || !equalSecret(request.ResetDiskToken, hostCLIProof(s.token)) {
+			http.Error(w, "请从本机 Cage 终端命令确认重建虚拟磁盘", http.StatusForbidden)
 			return
 		}
-		s.launchRequest(w, r, "start", s.startWindowsGuest)
-		return
-	}
-	if s.macosGuest != nil {
-		if input.System != "" && input.System != guestos.MacOS {
-			http.Error(w, "此配置已绑定 macOS 客机", http.StatusConflict)
+		if containerenv.Configured(s.profile) || request.SetAsideAbandoned || input.System != "" || input.GuestProfile != nil {
+			http.Error(w, "只支持重建现有本机虚拟机", http.StatusConflict)
 			return
 		}
-		s.launchRequest(w, r, "start", s.startMacOSGuest)
-		return
 	}
-	if input.System == guestos.MacOS {
-		pending, err := guestos.LoadInstallation(s.profile)
-		if err != nil {
+	if input.GuestProfile != nil {
+		if err := input.GuestProfile.Validate(); err != nil {
 			requestError(w, err)
 			return
 		}
-		if pending != nil && pending.System == guestos.MacOS {
-			if recovery, loadErr := guestos.LoadMacOSInstallRecovery(s.profile); loadErr != nil {
-				requestError(w, loadErr)
-				return
-			} else if recovery != nil {
-				s.resumePendingMacOSInstall(w, r, pending.ID)
-				return
-			}
-		}
 	}
-	if input.System == guestos.MacOS || input.System == guestos.Windows11 || input.CloneKey != "" {
-		s.beginGuestInstall(w, r, input)
+	if abandonedGuestSystem(input.System) {
+		http.Error(w, abandonedGuestMessage(input.System), http.StatusConflict)
+		return
+	}
+	if request.SetAsideAbandoned {
+		s.startAfterSettingAside(w, r, input)
 		return
 	}
 	pending, err := guestos.LoadInstallation(s.profile)
@@ -904,12 +1101,8 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "客户机安装记录无法读取，请保留现有数据", http.StatusConflict)
 		return
 	}
-	if pending != nil && pending.System == guestos.MacOS {
-		s.resumePendingMacOSInstall(w, r, pending.ID)
-		return
-	}
 	if pending != nil && !hostimage.IsLinux(pending.System) {
-		http.Error(w, "已有原生客户机安装，请继续原安装", http.StatusConflict)
+		http.Error(w, abandonedGuestMessage(pending.System), http.StatusConflict)
 		return
 	}
 	if pending != nil && input.System != "" && pending.System != input.System {
@@ -917,30 +1110,82 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if pending != nil {
+		if rebuild {
+			http.Error(w, "请先完成现有安装，再重建本机虚拟机", http.StatusConflict)
+			return
+		}
 		input.System = pending.System
 		s.beginGuestInstall(w, r, input)
 		return
 	}
 	boundSystem, err := s.installedLinuxSystem()
+	if abandoned := new(hostimage.AbandonedSystemError); errors.As(err, &abandoned) {
+		http.Error(w, abandonedGuestMessage(abandoned.System), http.StatusConflict)
+		return
+	}
 	if err != nil {
 		requestError(w, err)
 		return
 	}
 	if input.System != "" && input.System != boundSystem {
-		http.Error(w, "新环境使用 Debian 13；已有环境请继续使用原系统。", http.StatusConflict)
+		http.Error(w, "当前环境无法启动所选客户机系统，请保留原环境并重新检查安装选择", http.StatusConflict)
 		return
 	}
-	if input.Media != "" || input.SHA256 != "" {
-		http.Error(w, "只有原安装记录支持继续使用原镜像。", http.StatusConflict)
-		return
+	kind := "start"
+	if rebuild {
+		kind = "rebuild"
 	}
-	s.launchRequest(w, r, "start", func() error {
+	s.launchRequest(w, r, kind, func() error {
+		if err := s.prepareGuestProfile(input.GuestProfile); err != nil {
+			return err
+		}
 		if err := s.prepareEnvironment(); err != nil {
 			return err
 		}
-		return s.startEnvironment(true)
+		if rebuild {
+			stateDir := filepath.Join(s.profile, "state")
+			marker, err := os.Stat(filepath.Join(stateDir, ".agent-vm-base-version"))
+			if err != nil || !marker.Mode().IsRegular() || !limaInstanceReady(filepath.Join(stateDir, "lima", vmname.Template)) {
+				return errors.New("基础虚拟机尚未准备好，请先运行 cage setup")
+			}
+			if err := s.stopEnvironment(); err != nil {
+				return err
+			}
+			return s.startEnvironmentDisk(true, true)
+		}
+		return s.hookStartEnv(true)
 	})
 }
+
+// startAfterSettingAside is only offered in the Cage window, where the user
+// confirmed that the old environment is moved aside.
+func (s *Server) startAfterSettingAside(w http.ResponseWriter, r *http.Request, input guestInstallRequest) {
+	if !s.hasTrustedView(r) || requestInitiator(r) == jobInitiatorAgent || !s.localVMStorage() {
+		http.Error(w, "请在本机 Cage 窗口确认保留旧 Ubuntu 环境并新建 Debian", http.StatusForbidden)
+		return
+	}
+	if input.System != "" && input.System != guestos.Debian13 {
+		http.Error(w, "新环境只提供 Debian 13", http.StatusConflict)
+		return
+	}
+	if s.abandonedEnvironmentSystem() == "" {
+		http.Error(w, "没有需要保留的旧 Ubuntu 环境", http.StatusConflict)
+		return
+	}
+	s.launchRequest(w, r, "start", func() error {
+		if _, err := s.setAsideAbandonedEnvironment(); err != nil {
+			return err
+		}
+		if err := s.prepareGuestProfile(input.GuestProfile); err != nil {
+			return err
+		}
+		if err := s.prepareEnvironment(); err != nil {
+			return err
+		}
+		return s.hookStartEnv(true)
+	})
+}
+
 func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 	s.requestStop(w, r, false)
 }
@@ -950,50 +1195,78 @@ func (s *Server) requestStop(w http.ResponseWriter, r *http.Request, logout bool
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	initiator := requestInitiator(r)
 	for _, name := range []string{cage.InstanceName(s.profile, s.environmentDir()), "base-building"} {
 		if owner := cage.InstanceJobID(filepath.Join(s.profile, "state"), name); owner != "" {
 			_ = cage.RequestJobStop(s.profile, owner)
 		}
 	}
-	jobID := s.jobs.cancelRunningBy(requestInitiator(r))
+	jobID := s.jobs.cancelRunningBy(initiator)
 	if jobID != "" {
 		_ = cage.RequestJobStop(s.profile, jobID)
 	}
-	if s.macosGuest != nil {
-		// Stopping the guest revokes its current grant. A user's saved pause
-		// remains distinct so the next Mac start can honor the same intent.
-		_ = s.revokeNetworkNow("正在停止环境", false)
-	} else if s.windowsGuest == nil {
-		_ = s.pauseNetworkNow("正在停止环境")
-	}
+	_ = s.pauseNetworkNow("正在停止环境")
 	kind := "stop"
 	if logout {
 		kind = "logout"
 	}
-	s.launchRequest(w, r, kind, s.stopEnvironment)
+	s.launchFrom(w, initiator, kind, s.stopEnvironment)
 }
 
 func (s *Server) cookieName() string { u, _ := url.Parse(s.origin); return cookieName + "_" + u.Port() }
 
+// ticketScope records which extra proof /api/session grants with a ticket.
+type ticketScope int
+
+const (
+	ticketPlain ticketScope = iota
+	// ticketRemoteDesktop marks a desktop client that arrived over SSH.
+	ticketRemoteDesktop
+	// ticketTrustedView marks this computer's native desktop window.
+	ticketTrustedView
+)
+
 func (s *Server) issueTicket() string {
+	return s.issueScopedTicket(ticketPlain)
+}
+
+func (s *Server) issueScopedTicket(scope ticketScope) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tickets == nil {
 		s.tickets = map[string]time.Time{}
 	}
+	if s.ticketScopes == nil {
+		s.ticketScopes = map[string]ticketScope{}
+	}
 	for token, expires := range s.tickets {
 		if time.Now().After(expires) {
 			delete(s.tickets, token)
+			delete(s.ticketScopes, token)
 		}
 	}
 	token := randomToken()
 	s.tickets[token] = time.Now().Add(time.Minute)
+	if scope != ticketPlain {
+		s.ticketScopes[token] = scope
+	}
 	return token
 }
+
 func (s *Server) consumeTicket(token string) bool {
+	_, ok := s.consumeScopedTicket(token)
+	return ok
+}
+
+func (s *Server) consumeScopedTicket(token string) (ticketScope, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	expires, ok := s.tickets[token]
+	scope := s.ticketScopes[token]
 	delete(s.tickets, token)
-	return ok && time.Now().Before(expires)
+	delete(s.ticketScopes, token)
+	if !ok || !time.Now().Before(expires) {
+		return ticketPlain, false
+	}
+	return scope, true
 }

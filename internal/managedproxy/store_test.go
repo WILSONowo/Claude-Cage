@@ -104,8 +104,8 @@ external-controller: 0.0.0.0:9090
 tun: {enable: true}
 rules: [MATCH,DIRECT]
 proxies:
-  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080, password: private-secret}
-  - {name: chained, type: http, server: 127.0.0.1, port: 8080, dialer-proxy: edge}
+  - {name: edge, type: socks5, server: 203.0.113.10, port: 1080, password: private-secret}
+  - {name: chained, type: http, server: 203.0.113.10, port: 8080, dialer-proxy: edge}
 `
 
 func TestImportCompilesOnlyOwnedNetworkBoundary(t *testing.T) {
@@ -128,7 +128,7 @@ func TestImportCompilesOnlyOwnedNetworkBoundary(t *testing.T) {
 	if config["mixed-port"] != 17896 || config["allow-lan"] != false || config["ipv6"] != false || config["external-controller"] != nil {
 		t.Fatalf("import changed boundary: %v", config)
 	}
-	if !strings.Contains(string(b), "MATCH,CAGE") || strings.Contains(string(b), "DIRECT") || strings.Contains(string(b), "enable: true\nproxies:") {
+	if !strings.Contains(string(b), "IN-USER,cage,CAGE") || !strings.Contains(string(b), "MATCH,REJECT") || strings.Contains(string(b), "DIRECT") || strings.Contains(string(b), "enable: true\nproxies:") {
 		t.Fatal("unsafe imported routing")
 	}
 	if config["tun"].(map[string]any)["enable"] != false {
@@ -283,8 +283,8 @@ func TestRefreshIdentityAndInvalidUpdatePreserveNodes(t *testing.T) {
 }
 func TestSubscriptionFetchAndMetadata(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.UserAgent() != "clash.meta/Cage" {
-			t.Error("incorrect subscription user agent")
+		if ua := r.UserAgent(); ua != subscriptionUserAgent || strings.Contains(strings.ToLower(ua), "cage") {
+			t.Errorf("incorrect subscription user agent: %q", ua)
 		}
 		w.Header().Set("Subscription-Userinfo", "upload=2; download=3; total=100; expire=123; secret=credential")
 		io.WriteString(w, testNodes)

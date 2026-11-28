@@ -34,8 +34,13 @@ func (s *Server) startMonitors() {
 		return
 	}
 	ctx := s.lifetimeContextLocked()
-	s.monitors.Add(5)
+	s.monitors.Add(7)
 	s.mu.Unlock()
+	go func() {
+		defer s.monitors.Done()
+		s.monitorTokenUsage(ctx)
+	}()
+	go func() { defer s.monitors.Done(); s.monitorDesktopCodex(ctx) }()
 	go func() { defer s.monitors.Done(); s.monitorTerminalNotifications(ctx) }()
 	go func() {
 		defer s.monitors.Done()
@@ -75,11 +80,7 @@ func (s *Server) startMonitors() {
 	}()
 	go func() {
 		defer s.monitors.Done()
-		// macOS performs both probes from the same tick. Its periodic SSH
-		// attestation otherwise races this loop for the lifecycle lock.
-		if s.macosGuest == nil && (s.windowsGuest == nil || s.windowsGuest.NetworkPairingFile != "") {
-			s.monitorNetwork(ctx)
-		}
+		s.monitorNetwork(ctx)
 	}()
 }
 
@@ -131,17 +132,16 @@ func (s *Server) closeService() error {
 		// Closing PTYs first releases handlers blocked writing terminal input.
 		// The manager also rejects a terminal created by an already-admitted call.
 		s.terminals.close()
+		s.remoteApprovals.close()
+		s.clientBridge.close()
+		s.desktopAppOps.close()
 		s.closeBackground()
 		s.activities.Wait()
 		s.op.Lock()
 		defer s.op.Unlock()
-		s.closeMacOSScreenSharing()
 		s.closeProjectShares()
-		s.closeWindowsBrowser()
-		if s.windowsGuest != nil {
-			s.closeErr = s.closeProxyGate("控制服务正在退出，外网保持关闭")
-		}
-		s.closeWindowsNetwork()
+		s.closeHostTools()
+		s.notifications.stopWatcher()
 		s.mu.Lock()
 		browser := s.browserControl
 		s.ready = false
@@ -151,9 +151,7 @@ func (s *Server) closeService() error {
 			browser.close()
 		}
 		s.controlSession.close()
-		if s.windowsGuest == nil {
-			s.closeErr = s.closeProxyGate("控制服务正在退出，外网保持关闭")
-		}
+		s.closeErr = s.closeProxyGate("控制服务正在退出，外网保持关闭")
 		s.closeErr = errors.Join(s.closeErr, managedproxy.Stop(s.profile))
 		if s.controlPublished {
 			if err := os.Remove(filepath.Join(s.profile, "control.json")); err != nil && !os.IsNotExist(err) {

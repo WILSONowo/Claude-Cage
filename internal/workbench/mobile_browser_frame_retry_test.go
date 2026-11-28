@@ -90,22 +90,23 @@ func TestPhoneBrowserFrameNetworkConflictIsNotRetryable(t *testing.T) {
 			defer cancelEpoch()
 			session, cancelSession := context.WithCancel(room)
 			defer cancelSession()
-			s.phones.roomCtx = room
-			s.phones.roomProof = "paired-room-proof"
-			s.phones.browser.session = &phoneSurfaceSession{
+			slot := &phoneSlot{record: phoneRecord{ID: "test-phone", Lookup: "test-lookup"}, roomCtx: room}
+			s.phones.slots = []*phoneSlot{slot}
+			slot.roomProof = "paired-room-proof"
+			slot.browser.session = &phoneSurfaceSession{
 				id: id, token: "guest-token", ctx: session, cancel: cancelSession,
 				stopEpoch: context.AfterFunc(epoch, cancelSession),
 			}
 			r := httptest.NewRequest(http.MethodGet, "http://phone/api/mobile/browser/"+id+"/frame", nil)
 			r.SetPathValue("id", id)
-			r.Header.Set(mobilelink.PhoneRoomHeader, s.phones.roomProof)
+			r.Header.Set(mobilelink.PhoneRoomHeader, slot.roomProof)
 			r = r.WithContext(context.WithValue(r.Context(), accountEpochKey{}, epoch))
 			w := httptest.NewRecorder()
 			s.phoneSurfaceRequest(phoneBrowser, w, r)
 			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "确保网络检查已放行") {
 				t.Fatalf("host network failure became retryable: %d %s", w.Code, w.Body.String())
 			}
-			if s.phones.browser.session != nil || session.Err() == nil || closes.Load() != 1 {
+			if slot.browser.session != nil || session.Err() == nil || closes.Load() != 1 {
 				t.Fatal("blocked phone session was not retired")
 			}
 		})

@@ -58,7 +58,9 @@ try {
   controllerPID = JSON.parse(await readFile(join(profile, 'profile', 'control.json'), 'utf8')).pid;
   call(['service.start']);
   assert.equal(JSON.parse(await readFile(join(profile, 'profile', 'control.json'), 'utf8')).pid, controllerPID);
-  assert.equal(call(['call', 'settings.get'], undefined, 3).error.code, 'account_locked');
+  const missing = call(['call', 'settings.get'], undefined, 3).error;
+  assert.equal(missing.code, 'account_missing');
+  assert.equal(missing.next_action, 'account.create');
   const password = randomBytes(24).toString('base64url');
   call(['call', 'account.create', '--input', '-'], { username: 'agent_acceptance', password, confirm_password: password });
   const before = call(['call', 'settings.get']).data;

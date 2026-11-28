@@ -1,0 +1,972 @@
+Preserve fork host process ownership checks and provisioning progress handling.
+
+diff --git a/pkg/driver/vz/vm_darwin.go b/pkg/driver/vz/vm_darwin.go
+index 6313cb97..9d6a67a9 100644
+--- a/pkg/driver/vz/vm_darwin.go
++++ b/pkg/driver/vz/vm_darwin.go
+@@ -988,6 +988,16 @@ func createSockPair() (server, client *os.File, _ error) {
+ 	return server, client, nil
+ }
+ 
++// macOSIPSWPath keeps Lima's stable instance/socket paths intact, but gives
++// Apple's sandboxed installation service a path without symbolic links. A
++// hard-linked image.ipsw is insufficient when an ancestor (e.g. state) is a link.
++func macOSIPSWPath(instDir string) (string, error) {
++	if err := ensureIPSW(instDir); err != nil {
++		return "", err
++	}
++	return filepath.EvalSymlinks(filepath.Join(instDir, filenames.ImageIPSW))
++}
++
+ func ensureIPSW(instDir string) error {
+ 	ipsw := filepath.Join(instDir, filenames.ImageIPSW)
+ 	if osutil.FileExists(ipsw) {
+diff --git a/pkg/hostagent/requirements.go b/pkg/hostagent/requirements.go
+index e9f9657e..81cac49b 100644
+--- a/pkg/hostagent/requirements.go
++++ b/pkg/hostagent/requirements.go
+@@ -8,6 +8,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"os"
+ 	"os/exec"
+ 	"runtime"
+ 	"strconv"
+@@ -45,6 +46,9 @@ func (a *HostAgent) waitForFinalRequirements(ctx context.Context, bootDeadline t
+ 
+ func (a *HostAgent) waitForRequirements(label string, requirements []requirement) error {
+ 	retries := 200
++	if a.instName != "" && os.Getenv(limatype.EnvProvisioningInstance) == a.instName && *a.instConfig.OS == limatype.LINUX {
++		retries = int(cloudInitMonitorTimeout / (3 * time.Second))
++	}
+ 	if *a.instConfig.OS == limatype.DARWIN && *a.instConfig.VMType == limatype.QEMU {
+ 		var opts limatype.QEMUOpts
+ 		if limayaml.Convert(a.instConfig.VMOpts[limatype.QEMU], &opts, "vmOpts.qemu") == nil && opts.MacOS != nil && opts.MacOS.Installer {
+diff --git a/pkg/instance/provisioning_watch.go b/pkg/instance/provisioning_watch.go
+new file mode 100644
+index 00000000..6d800225
+--- /dev/null
++++ b/pkg/instance/provisioning_watch.go
+@@ -0,0 +1,88 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package instance
++
++import (
++	"context"
++	"fmt"
++	"os/exec"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/sirupsen/logrus"
++
++	"github.com/lima-vm/lima/v2/pkg/limatype"
++	"github.com/lima-vm/lima/v2/pkg/sshutil"
++)
++
++type baseProvisioningKey struct{}
++
++type baseProvisioningWatch struct {
++	interval time.Duration
++	sample   func(context.Context, *limatype.Instance) (int64, bool)
++}
++
++// WithLinuxBaseProvisioning allows a base template's first Linux boot to keep
++// fetching packages. Ordinary starts use the normal hostagent timeout.
++func WithLinuxBaseProvisioning(ctx context.Context) context.Context {
++	return context.WithValue(ctx, baseProvisioningKey{}, baseProvisioningWatch{30 * time.Second, aptPartialBytes})
++}
++
++// APT may spend minutes on a single index without writing a cloud-init log
++// line. Read only numeric sizes of in-flight files using this VM's SSH config.
++// find runs as root because _apt owns the private partial directories.
++const aptPartialCommand = "sudo -n find /var/lib/apt/lists/partial /var/cache/apt/archives/partial -maxdepth 1 -type f -printf '%s\\n' 2>/dev/null | awk '{n+=$1} END {printf \"%.0f\\n\", n}'"
++
++func aptPartialBytes(ctx context.Context, inst *limatype.Instance) (int64, bool) {
++	ssh, err := sshutil.NewSSHExe()
++	if err != nil {
++		return 0, false
++	}
++	args := append(ssh.Args, "-F", inst.SSHConfigFile, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", inst.Hostname, aptPartialCommand)
++	cmd := exec.CommandContext(ctx, ssh.Exe, args...)
++	cmd.WaitDelay = time.Second
++	out, err := cmd.Output()
++	if err != nil {
++		return 0, false
++	}
++	n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
++	return n, err == nil && n >= 0
++}
++
++func hostAgentWatchContext(parent context.Context, inst *limatype.Instance) (context.Context, func(bool), func() bool, context.CancelFunc) {
++	limit := watchHostAgentTimeout(parent)
++	deadline, stop := context.WithTimeoutCause(parent, limit, fmt.Errorf("环境启动超过 %s: %w", limit, context.DeadlineExceeded))
++	ctx, touch, expired := withIdleDeadline(deadline, watchHostAgentIdleTimeout(parent))
++	policy, enabled := parent.Value(baseProvisioningKey{}).(baseProvisioningWatch)
++	if !enabled || watchHostAgentIdleTimeout(parent) <= 0 || inst.Config == nil || inst.Config.OS == nil || *inst.Config.OS != limatype.LINUX {
++		return ctx, touch, expired, func() { stop(); touch(false) }
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		ticker := time.NewTicker(policy.interval)
++		defer ticker.Stop()
++		var previous int64 = -1
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case <-ticker.C:
++				probe, cancel := context.WithTimeout(ctx, 5*time.Second)
++				n, ok := policy.sample(probe, inst)
++				cancel()
++				if !ok {
++					continue
++				}
++				if previous >= 0 && n > 0 && n != previous {
++					touch(true)
++					logrus.Infof("正在下载 Linux 基础依赖，APT 临时文件合计 %d 字节", n)
++				}
++				previous = n
++			}
++		}
++	}()
++	return ctx, touch, expired, func() { stop(); <-done; touch(false) }
++}
+diff --git a/pkg/instance/provisioning_watch_test.go b/pkg/instance/provisioning_watch_test.go
+new file mode 100644
+index 00000000..6acac33e
+--- /dev/null
++++ b/pkg/instance/provisioning_watch_test.go
+@@ -0,0 +1,124 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package instance
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/lima-vm/lima/v2/pkg/limatype"
++)
++
++func TestLinuxBaseProvisioningWait(t *testing.T) {
++	for _, tc := range []struct {
++		name                string
++		sample              func(int64) (int64, bool)
++		ordinary, cancelled bool
++		elapsed             time.Duration
++		cause               string
++	}{
++		{"growing downloads hit hard limit", func(n int64) (int64, bool) { return n, true }, false, false, time.Hour, "启动超过"},
++		{"unchanged files stop", func(n int64) (int64, bool) { return 512, true }, false, false, 10 * time.Minute, "no hostagent progress"},
++		{"unreachable guest stops", func(n int64) (int64, bool) { return 0, false }, false, false, 10 * time.Minute, "no hostagent progress"},
++		{"ordinary boot keeps its deadline", nil, true, false, 10 * time.Minute, ""},
++		{"parent cancels while probe is running", nil, false, true, 30 * time.Second, ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				parent, cancel := context.WithCancel(t.Context())
++				defer cancel()
++				var polls int64
++				if !tc.ordinary {
++					policy := baseProvisioningWatch{30 * time.Second, func(ctx context.Context, _ *limatype.Instance) (int64, bool) {
++						polls++
++						if tc.cancelled {
++							cancel()
++							<-ctx.Done()
++							return 0, false
++						}
++						return tc.sample(polls)
++					}}
++					parent = WithWatchHostAgentIdleTimeout(WithWatchHostAgentTimeout(parent, time.Hour), 10*time.Minute)
++					parent = context.WithValue(parent, baseProvisioningKey{}, policy)
++				}
++				linux := limatype.LINUX
++				start := time.Now()
++				ctx, _, _, stop := hostAgentWatchContext(parent, &limatype.Instance{Config: &limatype.LimaYAML{OS: &linux}})
++				defer stop()
++				<-ctx.Done()
++				if elapsed := time.Since(start); elapsed != tc.elapsed {
++					t.Fatalf("waited %s, want %s", elapsed, tc.elapsed)
++				}
++				reason := context.DeadlineExceeded
++				if tc.cancelled {
++					reason = context.Canceled
++				}
++				if err := context.Cause(ctx); !errors.Is(err, reason) || !strings.Contains(err.Error(), tc.cause) {
++					t.Fatalf("wrong cause %v", err)
++				}
++			})
++		})
++	}
++}
++
++func TestLinuxBaseProvisioningBootEvents(t *testing.T) {
++	linux, plain := limatype.LINUX, true
++	inst := &limatype.Instance{Config: &limatype.LimaYAML{OS: &linux, Plain: &plain}}
++	for _, tc := range []struct{ name, status, want string }{
++		{"ready", `{"running":true}`, ""},
++		{"failure", `{"exiting":true,"errors":["guest boot failed"]}`, "guest boot failed"},
++		{"degraded", `{"running":true,"degraded":true}`, "degraded"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := t.TempDir()
++			stdout, stderr := filepath.Join(dir, "ha.stdout.log"), filepath.Join(dir, "ha.stderr.log")
++			if err := os.WriteFile(stdout, []byte(`{"status":`+tc.status+"}\n"), 0600); err != nil {
++				t.Fatal(err)
++			}
++			if err := os.WriteFile(stderr, nil, 0600); err != nil {
++				t.Fatal(err)
++			}
++			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++			defer cancel()
++			err := watchHostAgentEvents(WithLinuxBaseProvisioning(ctx), inst, stdout, stderr, time.Time{}, false)
++			if tc.want == "" {
++				if err != nil {
++					t.Fatal(err)
++				}
++			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
++				t.Fatalf("got %v, want %s", err, tc.want)
++			}
++		})
++	}
++}
++
++func TestCloudInitOutputExtendsIdleWithoutAPTActivity(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		linux := limatype.LINUX
++		policy := baseProvisioningWatch{time.Minute, func(context.Context, *limatype.Instance) (int64, bool) { return 0, false }}
++		parent := context.WithValue(t.Context(), baseProvisioningKey{}, policy)
++		parent = WithWatchHostAgentIdleTimeout(WithWatchHostAgentTimeout(parent, time.Hour), 10*time.Minute)
++		ctx, touch, _, stop := hostAgentWatchContext(parent, &limatype.Instance{Config: &limatype.LimaYAML{OS: &linux}})
++		defer stop()
++		for i := 0; i < 3; i++ {
++			time.Sleep(8 * time.Minute)
++			if ctx.Err() != nil {
++				t.Fatalf("active cloud-init timed out: %v", context.Cause(ctx))
++			}
++			touch(true)
++			synctest.Wait()
++		}
++		idleAt := time.Now()
++		<-ctx.Done()
++		if time.Since(idleAt) != 10*time.Minute || !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
++			t.Fatalf("stalled cloud-init: %s %v", time.Since(idleAt), context.Cause(ctx))
++		}
++	})
++}
+diff --git a/pkg/instance/start.go b/pkg/instance/start.go
+index d6bcaf35..3af1e9a1 100644
+--- a/pkg/instance/start.go
++++ b/pkg/instance/start.go
+@@ -290,6 +290,9 @@ func StartWithPaths(ctx context.Context, inst *limatype.Instance, launchHostAgen
+ 		if prepared.NerdctlArchiveCache != "" {
+ 			args = append(args, "--nerdctl-archive", prepared.NerdctlArchiveCache)
+ 		}
++		if _, firstBoot := ctx.Value(baseProvisioningKey{}).(baseProvisioningWatch); firstBoot && *inst.Config.OS == limatype.LINUX {
++			showProgress = true
++		}
+ 		if showProgress {
+ 			args = append(args, "--progress")
+ 		}
+@@ -297,6 +300,9 @@ func StartWithPaths(ctx context.Context, inst *limatype.Instance, launchHostAgen
+ 		// Not exec.CommandContext: the hostagent outlives this call, and os/exec
+ 		// would kill it whenever ctx ends, even after Start returned.
+ 		haCmd = exec.Command(limactl, args...)
++		if _, ok := ctx.Value(baseProvisioningKey{}).(baseProvisioningWatch); ok && *inst.Config.OS == limatype.LINUX {
++			haCmd.Env = append(os.Environ(), limatype.EnvProvisioningInstance+"="+inst.Name)
++		}
+ 
+ 		haCmd.SysProcAttr = executil.BackgroundSysProcAttr
+ 
+@@ -325,9 +331,11 @@ func StartWithPaths(ctx context.Context, inst *limatype.Instance, launchHostAgen
+ 	// Buffered: the goroutine that loses the race below must not block on its
+ 	// send for as long as the program lives (it would, once StartWithPaths
+ 	// has returned).
++	watchCtx, cancelWatch := context.WithCancel(ctx)
++	defer cancelWatch()
+ 	watchErrCh := make(chan error, 1)
+ 	go func() {
+-		watchErrCh <- watchHostAgentEvents(ctx, inst, haStdoutPath, haStderrPath, begin, showProgress)
++		watchErrCh <- watchHostAgentEvents(watchCtx, inst, haStdoutPath, haStderrPath, begin, showProgress)
+ 		close(watchErrCh)
+ 	}()
+ 	waitErrCh := make(chan error, 1)
+@@ -346,6 +354,8 @@ func StartWithPaths(ctx context.Context, inst *limatype.Instance, launchHostAgen
+ 		return watchErr
+ 		// leave the hostagent process running
+ 	case waitErr := <-waitErrCh:
++		cancelWatch()
++		<-watchErrCh
+ 		// waitErr should not be nil
+ 		return fmt.Errorf("host agent process has exited: %w", waitErr)
+ 	}
+@@ -355,29 +365,34 @@ func Start(ctx context.Context, inst *limatype.Instance, launchHostAgentForegrou
+ 	return StartWithPaths(ctx, inst, launchHostAgentForeground, showProgress, "", "")
+ }
+ 
+-func waitHostAgentStart(_ context.Context, haPIDPath, haStderrPath string) error {
+-	begin := time.Now()
+-	deadlineDuration := 5 * time.Second
+-	deadline := begin.Add(deadlineDuration)
++func waitHostAgentStart(ctx context.Context, haPIDPath, haStderrPath string) error {
++	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
++	defer cancel()
++	ticker := time.NewTicker(50 * time.Millisecond)
++	defer ticker.Stop()
+ 	for {
+-		if _, err := os.Stat(haPIDPath); !errors.Is(err, os.ErrNotExist) {
++		pid, err := store.ReadPIDFile(haPIDPath)
++		if err != nil {
++			return err
++		}
++		if pid != 0 {
+ 			return nil
+ 		}
+-		if time.Now().After(deadline) {
+-			return fmt.Errorf("hostagent (%#q) did not start up in %v (hint: see %#q)", haPIDPath, deadlineDuration, haStderrPath)
++		select {
++		case <-ctx.Done():
++			return fmt.Errorf("hostagent (%#q) did not start up (hint: see %#q): %w", haPIDPath, haStderrPath, ctx.Err())
++		case <-ticker.C:
+ 		}
+ 	}
+ }
+ 
+ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdoutPath, haStderrPath string, begin time.Time, showProgress bool) error {
+-	ctx, cancel := context.WithTimeout(ctx, watchHostAgentTimeout(ctx))
+-	defer cancel()
++	ctx, touch, idleExpired, stop := hostAgentWatchContext(ctx, inst)
++	defer stop()
+ 	// With an idle timeout, boot progress (including each cloud-init output
+ 	// line in progress mode) postpones the deadline: a boot that keeps making
+ 	// progress is not cut off, a stalled one still fails. Periodic events, such
+ 	// as port forwarding, repeat the last status and are not progress.
+-	ctx, touch, idleExpired := withIdleDeadline(ctx, watchHostAgentIdleTimeout(ctx))
+-	defer touch(false)
+ 	var lastProgress string
+ 	var lastCloudInit *hostagentevents.CloudInitProgress
+ 
+@@ -496,7 +511,7 @@ func withIdleDeadline(ctx context.Context, idle time.Duration) (context.Context,
+ 		return ctx, func(bool) {}, func() bool { return false }
+ 	}
+ 	ctx, cancel := context.WithCancelCause(ctx)
+-	errIdle := errors.New("no hostagent progress")
++	errIdle := fmt.Errorf("no hostagent progress for %s: %w", idle, context.DeadlineExceeded)
+ 	timer := time.AfterFunc(idle, func() { cancel(errIdle) })
+ 	touch := func(alive bool) {
+ 		if alive {
+diff --git a/pkg/limatype/lima_instance.go b/pkg/limatype/lima_instance.go
+index fada2f34..0d058c04 100644
+--- a/pkg/limatype/lima_instance.go
++++ b/pkg/limatype/lima_instance.go
+@@ -12,6 +12,10 @@ import (
+ 	"github.com/lima-vm/lima/v2/pkg/limatype/filenames"
+ )
+ 
++// EnvProvisioningInstance identifies the one hostagent whose boot requirements
++// may outlast the normal wait while its caller monitors Linux package progress.
++const EnvProvisioningInstance = "CAGE_BASE_PROVISIONING_INSTANCE"
++
+ type Status = string
+ 
+ const (
+diff --git a/pkg/networks/reconcile/reconcile.go b/pkg/networks/reconcile/reconcile.go
+index 989c7150..1ed003ef 100644
+--- a/pkg/networks/reconcile/reconcile.go
++++ b/pkg/networks/reconcile/reconcile.go
+@@ -227,7 +227,10 @@ func startNetwork(ctx context.Context, cfg *networks.Config, name string) error
+ 		return fmt.Errorf("daemon %#q needs to be installed", networks.SocketVMNet)
+ 	}
+ 	for _, daemon := range daemons {
+-		pid, _ := store.ReadPIDFile(cfg.PIDFile(name, daemon))
++		pid, err := store.ReadPIDFile(cfg.PIDFile(name, daemon))
++		if err != nil {
++			return err
++		}
+ 		if pid == 0 {
+ 			logrus.Infof("Starting %s daemon for %#q network", daemon, name)
+ 			if err := startDaemonWithRetry(ctx, cfg, name, daemon); err != nil {
+@@ -414,7 +417,10 @@ func stopNetwork(ctx context.Context, cfg *networks.Config, name string) error {
+ 		if ok, _ := cfg.IsDaemonInstalled(daemon); !ok {
+ 			continue
+ 		}
+-		pid, _ := store.ReadPIDFile(cfg.PIDFile(name, daemon))
++		pid, err := store.ReadPIDFile(cfg.PIDFile(name, daemon))
++		if err != nil {
++			return err
++		}
+ 		if pid != 0 {
+ 			logrus.Infof("Stopping %s daemon for %#q network", daemon, name)
+ 			if err := validateConfig(ctx, cfg); err != nil {
+@@ -433,7 +439,9 @@ func stopNetwork(ctx context.Context, cfg *networks.Config, name string) error {
+ 		// will cause subsequent start commands to fail.
+ 		startWaiting := time.Now()
+ 		for {
+-			if pid, _ := store.ReadPIDFile(cfg.PIDFile(name, daemon)); pid == 0 {
++			if current, err := store.ReadPIDFile(cfg.PIDFile(name, daemon)); err != nil {
++				return err
++			} else if current == 0 {
+ 				break
+ 			}
+ 			if time.Since(startWaiting) > 5*time.Second {
+diff --git a/pkg/networks/usernet/pidliveness_windows_test.go b/pkg/networks/usernet/pidliveness_windows_test.go
+new file mode 100644
+index 00000000..ac7858b3
+--- /dev/null
++++ b/pkg/networks/usernet/pidliveness_windows_test.go
+@@ -0,0 +1,44 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package usernet
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"golang.org/x/sys/windows"
++)
++
++func TestUsernetPIDSharingViolation(t *testing.T) {
++	t.Setenv("LIMA_HOME", t.TempDir())
++	name := "fixture"
++	path, err := PIDFile(name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
++		t.Fatal(err)
++	}
++	if err = os.WriteFile(path, []byte(fmt.Sprint(os.Getpid())), 0600); err != nil {
++		t.Fatal(err)
++	}
++	ptr, err := windows.UTF16PtrFromString(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	handle, err := windows.CreateFile(ptr, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, 0, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer windows.CloseHandle(handle)
++	for _, run := range []func(context.Context, string) error{Stop, Start} {
++		if err = run(t.Context(), name); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
++			t.Fatalf("unreadable live owner: %v", err)
++		}
++	}
++}
+diff --git a/pkg/networks/usernet/recoincile.go b/pkg/networks/usernet/recoincile.go
+index ebc477ce..177730a2 100644
+--- a/pkg/networks/usernet/recoincile.go
++++ b/pkg/networks/usernet/recoincile.go
+@@ -42,7 +42,10 @@ func Start(ctx context.Context, name string) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	pid, _ := store.ReadPIDFile(pidFile)
++	pid, err := store.ReadPIDFile(pidFile)
++	if err != nil {
++		return err
++	}
+ 	if pid == 0 {
+ 		qemuSock, err := Sock(name, QEMUSock)
+ 		if err != nil {
+@@ -133,7 +136,10 @@ func Stop(ctx context.Context, name string) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	pid, _ := store.ReadPIDFile(pidFile)
++	pid, err := store.ReadPIDFile(pidFile)
++	if err != nil {
++		return err
++	}
+ 
+ 	if pid != 0 {
+ 		logrus.Debugf("Stopping usernet daemon")
+@@ -153,9 +159,16 @@ func Stop(ctx context.Context, name string) error {
+ 	// will cause subsequent start commands to fail.
+ 	startWaiting := time.Now()
+ 	for {
+-		if pid, _ := store.ReadPIDFile(pidFile); pid == 0 {
++		current, err := store.ReadPIDFile(pidFile)
++		if err != nil {
++			return err
++		}
++		if current == 0 {
+ 			break
+ 		}
++		if current != pid {
++			return fmt.Errorf("usernet owner changed while stopping %s", name)
++		}
+ 		if time.Since(startWaiting) > 5*time.Second {
+ 			logrus.Infof("usernet network still running after 5 seconds. Attempting to forcibly kill")
+ 			if err := osutil.SysKill(pid, osutil.SigKill); err != nil {
+diff --git a/pkg/osutil/bootsession_others.go b/pkg/osutil/bootsession_others.go
+index 634ac75d..9419e130 100644
+--- a/pkg/osutil/bootsession_others.go
++++ b/pkg/osutil/bootsession_others.go
+@@ -1,11 +1,11 @@
+-//go:build !darwin && !linux
+-
+-// SPDX-FileCopyrightText: Copyright The Lima Authors
+-// SPDX-License-Identifier: Apache-2.0
+-
+-package osutil
+-
+-// BootSessionID returns an identifier of the current boot of the host.
+-func BootSessionID() (string, error) {
+-	return "", ErrBootSessionNotSupported
+-}
++//go:build !darwin && !linux && !windows
++
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package osutil
++
++// BootSessionID returns an identifier of the current boot of the host.
++func BootSessionID() (string, error) {
++	return "", ErrBootSessionNotSupported
++}
+diff --git a/pkg/osutil/bootsession_windows.go b/pkg/osutil/bootsession_windows.go
+new file mode 100644
+index 00000000..bac58224
+--- /dev/null
++++ b/pkg/osutil/bootsession_windows.go
+@@ -0,0 +1,29 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package osutil
++
++import (
++	"errors"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++// The boot session UUID identifies one boot even if a process ID is reused.
++func BootSessionID() (string, error) {
++	var info struct {
++		ID           windows.GUID
++		FirmwareType uint32
++		_            uint32
++		BootFlags    uint64
++	}
++	var size uint32
++	if err := windows.NtQuerySystemInformation(windows.SystemBootEnvironmentInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), &size); err != nil {
++		return "", err
++	}
++	if size < uint32(unsafe.Sizeof(info.ID)) || info.ID == (windows.GUID{}) {
++		return "", errors.New("invalid Windows boot identifier")
++	}
++	return info.ID.String(), nil
++}
+diff --git a/pkg/store/instance.go b/pkg/store/instance.go
+index 1eb9eccd..bcd22d6f 100644
+--- a/pkg/store/instance.go
++++ b/pkg/store/instance.go
+@@ -13,7 +13,6 @@ import (
+ 	"runtime"
+ 	"strconv"
+ 	"strings"
+-	"syscall"
+ 	"text/tabwriter"
+ 	"text/template"
+ 	"time"
+@@ -213,72 +212,18 @@ func ReadPIDFile(path string) (int, error) {
+ 		logrus.Debugf("Ignoring PID file %#q left behind by a previous boot", path)
+ 		return 0, nil
+ 	}
+-	f, err := os.Open(path)
++	b, err := os.ReadFile(path)
+ 	if err != nil {
+ 		if errors.Is(err, os.ErrNotExist) {
+ 			return 0, nil
+ 		}
+ 		return 0, err
+ 	}
+-	b, err := io.ReadAll(f)
+-	if err != nil {
+-		_ = f.Close()
+-		return 0, err
+-	}
+-	info, err := f.Stat()
+-	_ = f.Close()
+-	if err != nil {
+-		return 0, err
+-	}
+ 	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+ 	if err != nil {
+ 		return 0, err
+ 	}
+-	if processStartedAfter(pid, info.ModTime()) {
+-		// Leave removal to the next writer, as for a previous-boot marker.
+-		logrus.Warnf("Ignoring stale PID file %#q: PID %d now belongs to a newer process", path, pid)
+-		return 0, nil
+-	}
+-	proc, err := os.FindProcess(pid)
+-	if err == nil {
+-		defer proc.Release()
+-	}
+-	if runtime.GOOS == "windows" {
+-		// On Windows, os.FindProcess will fail if the process does not exist.
+-		// It succeeds for an exited process that another handle keeps open.
+-		if err == nil {
+-			if processExited(pid) {
+-				logrus.Warnf("Removing stale PID file %#q: process %d has exited", path, pid)
+-				_ = os.Remove(path)
+-				return 0, nil
+-			}
+-			return pid, nil
+-		}
+-		var errno syscall.Errno
+-		const ErrorInvalidParameter syscall.Errno = 0x57
+-		if errors.As(err, &errno) && errno == ErrorInvalidParameter {
+-			logrus.Warnf("Removing stale PID file %#q: process %d has exited", path, pid)
+-			_ = os.Remove(path)
+-			return 0, nil
+-		}
+-	}
+-	if err != nil {
+-		return 0, err
+-	}
+-	err = proc.Signal(syscall.Signal(0))
+-	if err != nil {
+-		if errors.Is(err, os.ErrProcessDone) {
+-			logrus.Warnf("Removing stale PID file %#q: process %d has exited", path, pid)
+-			_ = os.Remove(path)
+-			return 0, nil
+-		}
+-		// We may not have permission to send the signal (e.g. to network daemon running as root).
+-		// But if we get a permissions error, it means the process is still running.
+-		if !errors.Is(err, os.ErrPermission) {
+-			return 0, err
+-		}
+-	}
+-	return pid, nil
++	return readCurrentPID(path, pid)
+ }
+ 
+ // sshPortFromConfig extracts the SSH port from an ssh config file.
+diff --git a/pkg/store/pidfile.go b/pkg/store/pidfile.go
+index 781b8d4e..6c09cfe5 100644
+--- a/pkg/store/pidfile.go
++++ b/pkg/store/pidfile.go
+@@ -106,7 +106,30 @@ func staleBootSession(dir, current string) (bool, error) {
+ }
+ 
+ func writeBootSessionMarker(dir, id string) error {
+-	return os.WriteFile(filepath.Join(dir, filenames.BootSession), []byte(id+"\n"), 0o644)
++	path := filepath.Join(dir, filenames.BootSession)
++	// Publish the complete boot ID; concurrent inspectors must never see
++	// an empty marker and treat all the running processes as stale.
++	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == id {
++		return nil
++	}
++	f, err := os.CreateTemp(dir, ".boot-session-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(f.Name())
++	if _, err = f.WriteString(id + "\n"); err == nil {
++		err = f.Chmod(0644)
++	}
++	if err == nil {
++		err = f.Sync()
++	}
++	if closeErr := f.Close(); err == nil {
++		err = closeErr
++	}
++	if err != nil {
++		return err
++	}
++	return os.Rename(f.Name(), path)
+ }
+ 
+ func removePIDFiles(dir string) error {
+diff --git a/pkg/store/pidliveness_unix.go b/pkg/store/pidliveness_unix.go
+new file mode 100644
+index 00000000..6f8a73f3
+--- /dev/null
++++ b/pkg/store/pidliveness_unix.go
+@@ -0,0 +1,33 @@
++//go:build !windows
++
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package store
++
++import (
++	"errors"
++	"os"
++	"syscall"
++)
++
++func readCurrentPID(path string, pid int) (int, error) {
++	proc, err := os.FindProcess(pid)
++	if err != nil {
++		return 0, err
++	}
++	defer proc.Release()
++	err = proc.Signal(syscall.Signal(0))
++	if err != nil {
++		if errors.Is(err, os.ErrProcessDone) {
++			_ = os.Remove(path)
++			return 0, nil
++		}
++		// We may not have permission to send the signal (e.g. to network daemon running as root).
++		// But if we get a permissions error, it means the process is still running.
++		if !errors.Is(err, os.ErrPermission) {
++			return 0, err
++		}
++	}
++	return pid, nil
++}
+diff --git a/pkg/store/pidliveness_windows.go b/pkg/store/pidliveness_windows.go
+new file mode 100644
+index 00000000..90d1cdda
+--- /dev/null
++++ b/pkg/store/pidliveness_windows.go
+@@ -0,0 +1,131 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package store
++
++import (
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"strconv"
++	"strings"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++// Windows can still open an exited process when another handle pins its PID.
++func windowsPIDAlive(pid int) (bool, error) {
++	if pid < 1 || uint64(pid) > 1<<32-1 {
++		return false, fmt.Errorf("invalid VM process ID: %d", pid)
++	}
++	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
++	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
++		return false, nil
++	}
++	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
++		// A protected process can deny a new handle even after exit. If its
++		// PID is still in the process list keep the instance busy.
++		snapshot, snapErr := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
++		if snapErr != nil {
++			return false, snapErr
++		}
++		defer windows.CloseHandle(snapshot)
++		entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
++		for snapErr = windows.Process32First(snapshot, &entry); snapErr == nil; snapErr = windows.Process32Next(snapshot, &entry) {
++			if entry.ProcessID == uint32(pid) {
++				return true, nil
++			}
++		}
++		if errors.Is(snapErr, windows.ERROR_NO_MORE_FILES) {
++			return false, nil
++		}
++		return false, snapErr
++	}
++	if err != nil {
++		return false, err
++	}
++	defer windows.CloseHandle(h)
++	state, err := windows.WaitForSingleObject(h, 0)
++	return state != windows.WAIT_OBJECT_0, err
++}
++
++func readCurrentPID(path string, pid int) (int, error) {
++	alive, err := windowsPIDAlive(pid)
++	if err != nil {
++		return 0, err
++	}
++	if alive {
++		file, err := os.Open(path)
++		if os.IsNotExist(err) {
++			return 0, nil
++		}
++		if err != nil {
++			return 0, err
++		}
++		defer file.Close()
++		// Bind the modification time to the same marker that named this PID.
++		data, err := io.ReadAll(io.LimitReader(file, 32))
++		if err != nil {
++			return 0, err
++		}
++		current, err := strconv.Atoi(strings.TrimSpace(string(data)))
++		if err != nil {
++			return 0, err
++		}
++		if current != pid {
++			return 0, fmt.Errorf("VM PID changed while checking %s; retry", path)
++		}
++		info, err := file.Stat()
++		if err != nil {
++			return 0, err
++		}
++		reused, err := processStartedAfter(pid, info.ModTime())
++		if err != nil {
++			return 0, err
++		}
++		if reused {
++			return 0, nil
++		}
++		return pid, nil
++	}
++	// Remove only the same still-stale record. A concurrent launcher may
++	// replace it between our initial read and this exclusive open.
++	ptr, err := windows.UTF16PtrFromString(path)
++	if err != nil {
++		return 0, err
++	}
++	h, err := windows.CreateFile(ptr, windows.GENERIC_READ|windows.DELETE, windows.FILE_SHARE_READ, nil,
++		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
++	if os.IsNotExist(err) {
++		return 0, nil
++	}
++	if err != nil {
++		return 0, err
++	}
++	f := os.NewFile(uintptr(h), path)
++	defer f.Close()
++	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
++		return 0, fmt.Errorf("cannot verify VM PID file %s", path)
++	}
++	b, err := io.ReadAll(io.LimitReader(f, 32))
++	if err != nil {
++		return 0, err
++	}
++	current, err := strconv.Atoi(strings.TrimSpace(string(b)))
++	if err != nil {
++		return 0, err
++	}
++	if current != pid {
++		return 0, fmt.Errorf("VM PID changed while checking %s; retry", path)
++	}
++	if alive, err := windowsPIDAlive(pid); err != nil || alive {
++		return pid, err
++	}
++	remove := byte(1)
++	if err := windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &remove, uint32(unsafe.Sizeof(remove))); err != nil {
++		return 0, err
++	}
++	return 0, nil
++}
+diff --git a/pkg/store/process_windows.go b/pkg/store/process_windows.go
+index 2987dbc4..ccb0b108 100644
+--- a/pkg/store/process_windows.go
++++ b/pkg/store/process_windows.go
+@@ -4,6 +4,7 @@
+ package store
+ 
+ import (
++	"fmt"
+ 	"time"
+ 	"unsafe"
+ 
+@@ -17,23 +18,26 @@ const pidFileTimeSlack = 2 * time.Second
+ // A process created after the PID file was written cannot be its owner. This
+ // also covers old PID files without a boot marker (Windows has no boot ID).
+ // Query failures retain the marker: they do not prove that its owner is gone.
+-func processStartedAfter(pid int, modified time.Time) bool {
++func processStartedAfter(pid int, modified time.Time) (bool, error) {
+ 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+ 	if err == nil {
+ 		defer windows.CloseHandle(handle)
+ 		var created, exited, kernel, user windows.Filetime
+-		if windows.GetProcessTimes(handle, &created, &exited, &kernel, &user) == nil {
+-			return created.Nanoseconds() > modified.Add(pidFileTimeSlack).UnixNano()
++		if windows.GetProcessTimes(handle, &created, &exited, &kernel, &user) == nil && created != (windows.Filetime{}) {
++			return created.Nanoseconds() > modified.Add(pidFileTimeSlack).UnixNano(), nil
+ 		}
+ 	}
+ 	// The snapshot includes processes whose handles we cannot open.
+ 	created, ok := processCreationTimeFromSnapshot(pid)
+-	return ok && created > modified.Add(pidFileTimeSlack).UnixNano()
++	if !ok {
++		return false, fmt.Errorf("cannot confirm creation time of Windows process %d", pid)
++	}
++	return created > modified.Add(pidFileTimeSlack).UnixNano(), nil
+ }
+ 
+ func processCreationTimeFromSnapshot(pid int) (int64, bool) {
+ 	size := uint32(64 * 1024)
+-	for range 8 {
++	for size <= 64<<20 {
+ 		buf := make([]byte, size)
+ 		var length uint32
+ 		err := windows.NtQuerySystemInformation(windows.SystemProcessInformation, unsafe.Pointer(&buf[0]), size, &length)
+@@ -48,10 +52,13 @@ func processCreationTimeFromSnapshot(pid int) (int64, bool) {
+ 		for len(buf) >= int(unsafe.Sizeof(windows.SYSTEM_PROCESS_INFORMATION{})) {
+ 			info := (*windows.SYSTEM_PROCESS_INFORMATION)(unsafe.Pointer(&buf[0]))
+ 			if info.UniqueProcessID == uintptr(pid) {
++				if info.CreateTime <= 0 {
++					return 0, false
++				}
+ 				created := windows.Filetime{LowDateTime: uint32(info.CreateTime), HighDateTime: uint32(info.CreateTime >> 32)}
+ 				return created.Nanoseconds(), true
+ 			}
+-			if info.NextEntryOffset == 0 || info.NextEntryOffset > uint32(len(buf)) {
++			if uintptr(info.NextEntryOffset) < unsafe.Sizeof(*info) || info.NextEntryOffset > uint32(len(buf)) {
+ 				break
+ 			}
+ 			buf = buf[info.NextEntryOffset:]
+diff --git a/pkg/store/process_windows_test.go b/pkg/store/process_windows_test.go
+index 67ffb53a..0f0a2097 100644
+--- a/pkg/store/process_windows_test.go
++++ b/pkg/store/process_windows_test.go
+@@ -96,7 +96,7 @@ func TestReadPIDFileRejectsReusedWindowsPID(t *testing.T) {
+ 				if pid, err := ReadPIDFile(path); err != nil || pid != 0 {
+ 					t.Fatalf("reused PID accepted: %d, %v", pid, err)
+ 				}
+-				if _, err := os.Stat(path); err != nil || processExited(os.Getpid()) {
++				if _, err := os.Stat(path); err != nil {
+ 					t.Fatal("reader removed the marker or signaled its new owner", err)
+ 				}
+ 				// The next startup replaces the stale file with its real owner.
+@@ -127,3 +127,18 @@ func TestReadPIDFileRemovesExitedWindowsProcess(t *testing.T) {
+ 		t.Fatal("dead process marker not removed", err)
+ 	}
+ }
++
++func TestPIDMarkerChangedBeforeLivenessRead(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "ha.pid")
++	// The first read saw our live PID, then a new launcher replaced its marker.
++	replacement := []byte("2147483647\n")
++	if err := os.WriteFile(path, replacement, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if pid, err := readCurrentPID(path, os.Getpid()); err == nil || pid != 0 {
++		t.Fatalf("trusted previous owner: %d, %v", pid, err)
++	}
++	if b, err := os.ReadFile(path); err != nil || string(b) != string(replacement) {
++		t.Fatal("replacement was modified", err)
++	}
++}

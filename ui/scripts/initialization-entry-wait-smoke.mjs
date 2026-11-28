@@ -28,7 +28,7 @@ async function runScenario(name, firstWaitMs, rejectFirst = false) {
   let fixture;
   let completeCount = 0;
   let pending;
-  const timeoutMessage = "等待后台检查结束超时，请稍后重试。";
+  const timeoutMessage = "等待后台检查结束超时，请稍后重试进入工作台。";
   const screenshot = async (label) => {
     const filename = path.join(evidence, `${name}-${label}.png`);
     await fixture.page.screenshot({ path: filename, fullPage: true });
@@ -40,9 +40,9 @@ async function runScenario(name, firstWaitMs, rejectFirst = false) {
       initialization: { required: true, tracked: true, started: true },
       clientContext: { mode: "local", connection_id: "local", client_platform: "windows", server_platform: "windows" },
       beforeNavigate: async (page, state) => {
-        state.account.guest_system = "windows-11";
+        state.account.guest_system = "debian-13";
         Object.assign(state.status, {
-          guest_system: "windows-11", ready: true, vm_running: true,
+          guest_system: "debian-13", ready: true, vm_running: true,
           safety: { gate: { mode: "open", until: new Date(Date.now() + 3600000).toISOString() } },
         });
         await page.addInitScript(() => localStorage.setItem("cage.audio", JSON.stringify({ muted: true })));
@@ -77,7 +77,7 @@ async function runScenario(name, firstWaitMs, rejectFirst = false) {
     const { page } = fixture;
     result.browserVersion = fixture.browser.version();
     page.setDefaultTimeout(5000);
-    const entryButton = () => page.getByRole("button", { name: "开始使用 Cage", exact: true });
+    const entryButton = () => page.getByRole("button", { name: "进入工作台", exact: true });
     const waitingButton = () => page.getByRole("button", { name: "正在进入…", exact: true });
     const workbench = () => page.getByRole("complementary", { name: "项目与终端" });
     await entryButton().waitFor();
@@ -121,8 +121,8 @@ async function runScenario(name, firstWaitMs, rejectFirst = false) {
         assert.deepEqual(sample, {
           buttonPresent: true, disabled: true, ariaBusy: "true", spinner: true,
           readyTitle: "Cage 已准备就绪", readyPanel: true,
-          waitingHeading: "正在打开 Cage",
-          waitingStatus: "正在等待后台检查结束…",
+          waitingHeading: "正在进入工作台",
+          waitingStatus: "正在等待后台检查结束并确认环境状态，请稍候…",
           stopInstallation: false, installationOperation: false,
           previousDisabled: true, workbenchPresent: false,
         }, `entry waiting UI at ${elapsedMs}ms`);

@@ -23,9 +23,11 @@ func holdProjectNetworkMonitor(t *testing.T, s *Server) func() {
 	monitorStopped := make(chan struct{})
 	go func() {
 		defer close(monitorStopped)
-		s.runNetworkMonitor(ctx, nil, func() {
-			close(probeStarted)
-			<-releaseProbe
+		runNetworkMonitor(ctx, func(skipped *int) {
+			s.withNetworkMonitorLock(s.startMonitorTiming(), skipped, func() {
+				close(probeStarted)
+				<-releaseProbe
+			})
 		})
 	}()
 	stop := sync.OnceFunc(func() {
@@ -42,39 +44,27 @@ func holdProjectNetworkMonitor(t *testing.T, s *Server) func() {
 	return stop
 }
 
-func TestQueuedProjectOpensGrantBothDirectories(t *testing.T) {
+func TestProjectOperationsServeConcurrentWaiters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := testServer(t)
-		s.ready = true
-		s.projectShares = make(map[string]*projectShare)
-		paths := []string{t.TempDir(), t.TempDir()}
-		for i, raw := range paths {
-			path, err := filepath.EvalSymlinks(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			paths[i] = path
-			s.projectShares[path] = &projectShare{done: make(chan struct{})}
-		}
-		stop := holdProjectNetworkMonitor(t, s)
-		defer stop()
+		s, first, second := groupFixture(t)
+		stopMonitor := holdProjectNetworkMonitor(t, s)
+		defer stopMonitor()
 		var requests []<-chan *httptest.ResponseRecorder
-		for _, path := range paths {
-			requests = append(requests, startProjectOperationRequest(t, s, context.Background(), "/api/projects/open", map[string]any{"workspace": path, "add": true}))
+		for _, folder := range []string{first, second} {
+			requests = append(requests, startProjectOperationRequest(t, s, context.Background(), "/api/projects/save", projectGroup{Name: "queued", Folders: []string{folder}}))
 		}
-		for _, req := range requests {
-			assertProjectOperationWaiting(t, req)
+		for _, done := range requests {
+			assertProjectOperationWaiting(t, done)
 		}
-		stop()
-		for _, req := range requests {
-			if res := projectOperationResponse(t, req); res.Code != http.StatusOK {
-				t.Fatal(res.Code, res.Body.String())
+		stopMonitor()
+		for _, done := range requests {
+			if w := projectOperationResponse(t, done); w.Code != http.StatusOK {
+				t.Fatalf("concurrent save: %d %s", w.Code, w.Body.String())
 			}
 		}
-		for _, path := range paths {
-			if _, err := s.projectWorkspace(path); err != nil {
-				t.Fatal(err)
-			}
+		groups, err := s.projectGroups()
+		if err != nil || len(groups) != 2 {
+			t.Fatalf("saved groups = %v, error = %v; want two distinct projects", groups, err)
 		}
 	})
 }
@@ -185,7 +175,11 @@ func TestNetworkMonitorSeparatesProjectYieldFromLockSkips(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			s.runNetworkMonitor(ctx, nil, func() { panic("monitor acquired held lock") })
+			runNetworkMonitor(ctx, func(skipped *int) {
+				timing := s.startMonitorTiming()
+				s.withNetworkMonitorLock(timing, skipped, func() { panic("monitor acquired held lock") })
+				s.recordMonitorTiming("network", timing)
+			})
 		}()
 		synctest.Wait()
 		// The log store rotates using filesystem mtimes (real time), while
@@ -267,7 +261,39 @@ func projectOperationResponse(t *testing.T, done <-chan *httptest.ResponseRecord
 	}
 }
 
-func TestProjectOpenAbandonsNetworkWait(t *testing.T) {
+func TestProjectOperationsWaitForNetworkMonitor(t *testing.T) {
+	for _, operation := range []string{"save", "open"} {
+		t.Run(operation, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, folder, _ := groupFixture(t)
+				group := projectGroup{Name: "monitor-project", Folders: []string{folder}}
+				var body any = group
+				if operation == "open" {
+					saveGroupRequest(t, s, group, http.StatusOK)
+					body = map[string]any{"workspace": folder, "add": false, "activate": true}
+				}
+				stopMonitor := holdProjectNetworkMonitor(t, s)
+				defer stopMonitor()
+				done := startProjectOperationRequest(t, s, context.Background(), "/api/projects/"+operation, body)
+				assertProjectOperationWaiting(t, done)
+				stopMonitor()
+				w := projectOperationResponse(t, done)
+				if w.Code != http.StatusOK {
+					t.Fatalf("%s after monitor released lock: %d %s", operation, w.Code, w.Body.String())
+				}
+				groups, err := s.projectGroups()
+				if err != nil || len(groups) != 1 || groups[0].Workspace != folder {
+					t.Fatalf("saved projects = %+v, error = %v; want one project for %q", groups, err, folder)
+				}
+				if operation == "open" && s.workspace() != folder {
+					t.Fatalf("project was not activated: %q", s.workspace())
+				}
+			})
+		})
+	}
+}
+
+func TestProjectSaveAbandonsNetworkWait(t *testing.T) {
 	for _, scenario := range []struct {
 		name string
 		stop func(*Server, context.CancelFunc)
@@ -278,15 +304,13 @@ func TestProjectOpenAbandonsNetworkWait(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				s := testServer(t)
-				s.ready = true
-				folder := t.TempDir()
+				s, folder, _ := groupFixture(t)
 				stopMonitor := holdProjectNetworkMonitor(t, s)
 				defer stopMonitor()
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				done := startProjectOperationRequest(t, s, ctx, "/api/projects/open", map[string]any{
-					"workspace": folder, "add": true,
+				done := startProjectOperationRequest(t, s, ctx, "/api/projects/save", projectGroup{
+					Name: "monitor-canceled-project", Folders: []string{folder},
 				})
 				assertProjectOperationWaiting(t, done)
 				scenario.stop(s, cancel)

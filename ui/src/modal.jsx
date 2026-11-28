@@ -1,3 +1,4 @@
+import { useTranslation } from "./interface-language.mjs";
 import { X } from "lucide-react";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -6,6 +7,7 @@ const available = node => node.tabIndex >= 0 && !node.matches(":disabled") &&
   !node.closest("[inert]") && node.getClientRects().length > 0 && getComputedStyle(node).visibility === "visible";
 
 export function Modal({ title, children, onClose, wide = false, footer, anchor, className = "", style, headerActions, initialFocusRef }) {
+  const tr = useTranslation();
   const panel = useRef(),
     closeRef = useRef(onClose);
   // React focuses autoFocus children during commit, before layout effects run.
@@ -114,15 +116,15 @@ export function Modal({ title, children, onClose, wide = false, footer, anchor, 
         role="dialog"
         tabIndex={-1}
         aria-modal="true"
-        aria-label={title}
+        aria-label={tr(title)}
       >
         <header className="modal-head">
-          <h2>{title}</h2>
+          <h2>{tr(title)}</h2>
           {headerActions}
           {onClose && (
             <button
               className="icon-button close-modal"
-              aria-label="关闭面板"
+              aria-label={tr("关闭面板")}
               onClick={onClose}
             >
               <X size={18} aria-hidden="true" />

@@ -23,7 +23,7 @@ func TestInterruptedBaseBuildingContinuesWithDebian(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	response := trustedViewRequestForTest(s, http.MethodGet, "/api/environment/guest-systems", "", true)
+	response := desktopRequestForTest(s, http.MethodGet, "/api/environment/guest-systems", nil)
 	if response.Code != http.StatusOK {
 		t.Fatalf("installation view refused: %d %s", response.Code, response.Body.String())
 	}
@@ -36,7 +36,10 @@ func TestInterruptedBaseBuildingContinuesWithDebian(t *testing.T) {
 	if view.Fresh || view.Pending != nil || view.Reselect || view.Reason != "" {
 		t.Fatalf("interrupted base offered a choice or an explanation: %+v", view)
 	}
-	if response := trustedViewRequestForTest(s, http.MethodPost, "/api/start", `{"guest_system":"ubuntu-22.04"}`, true); response.Code != http.StatusConflict {
+	if found := s.abandonedGuestList(); len(found) != 0 {
+		t.Fatalf("interrupted Debian base reported as an unsupported guest: %v", found)
+	}
+	if response := desktopRequestForTest(s, http.MethodPost, "/api/start", []byte(`{"guest_system":"ubuntu-22.04"}`)); response.Code != http.StatusConflict {
 		t.Fatalf("another system accepted for the interrupted base: %d", response.Code)
 	}
 	for _, name := range []string{"lima.yaml", "cloud-config.yaml", "lima-version"} {

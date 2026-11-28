@@ -38,12 +38,26 @@ function Run-Setup([string]$installDir, [string]$phase, [int]$expected, [scriptb
 }
 try {
     foreach ($name in 'Cage.ico','CageInstallerOptions.nsh','installation-files.ps1','verified-file-deletion.cs') { Copy-Item -LiteralPath (Join-Path $PackagingDirectory $name) -Destination $build }
-    foreach ($name in 'close-installation.ps1','installer-process.cs') {
+    foreach ($name in 'close-installation.ps1','installer-process.cs','CageInstallerLanguages.nsh','CageInstallerLanguageSelection.nsh') {
         $file = Join-Path $PackagingDirectory $name
         if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file -Destination $build }
     }
+    $languages = Join-Path $PackagingDirectory 'languages'
+    if (Test-Path -LiteralPath $languages -PathType Container) {
+        Copy-Item -LiteralPath $languages -Destination $build -Recurse
+    }
     $source = Get-Content -Raw -LiteralPath (Join-Path $PackagingDirectory 'Cage.nsi')
     $source = $source.Replace('Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage',$keyName).Replace('Global\Cage.Installation',('Local\CageInstallerTests.' + $id))
+    # Exercise PATH registration in the fixture's registry subtree only.
+    $pathScript = '..\..\cmd\cage\terminal-path.ps1'
+    if ($source.Contains($pathScript)) {
+        $pathSource = Get-Content -LiteralPath (Join-Path $PackagingDirectory $pathScript) -Raw
+        $pathSource = $pathSource.Replace("CreateSubKey('Environment')", "CreateSubKey('$keyName\Environment')")
+        $pathSource = $pathSource.Replace("CreateSubKey('Software\ClaudeCage\TerminalCommand')", "CreateSubKey('$keyName\TerminalCommand')")
+        Assert (!$pathSource.Contains("CreateSubKey('Environment')") -and !$pathSource.Contains("Software\ClaudeCage\TerminalCommand")) 'Unsafe terminal PATH fixture'
+        Set-Content -LiteralPath (Join-Path $build 'terminal-path.ps1') -Value $pathSource -Encoding utf8BOM
+        $source = $source.Replace($pathScript, 'terminal-path.ps1')
+    }
     $source = $source.Replace('SetCompressorDictSize 32', 'SetCompress off')
     # Emulate a scanner holding the staging directory without delete sharing
     # exactly at publication. Only this isolated installer owns the handle.
@@ -81,7 +95,7 @@ try {
     }
     $AppDirectory = (Get-Item -LiteralPath $AppDirectory).FullName
     $version = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../VERSION')).Trim()
-    & $MakeNSIS /V2 /INPUTCHARSET UTF8 "/DAPP_DIR=$AppDirectory" "/DVERSION=$version" "/DVERSION_NUMERIC=$(($version -split '-')[0]).0" "/DFILE_MANIFEST=$AppDirectory\Cage.install-files.json" "/DOUTPUT_FILE=$setup" (Join-Path $build 'Cage.nsi')
+    & $MakeNSIS /WX /V2 /INPUTCHARSET UTF8 "/DAPP_DIR=$AppDirectory" "/DVERSION=$version" "/DVERSION_NUMERIC=$(($version -split '-')[0]).0" "/DFILE_MANIFEST=$AppDirectory\Cage.install-files.json" "/DOUTPUT_FILE=$setup" (Join-Path $build 'Cage.nsi')
     Assert ($LASTEXITCODE -eq 0) 'Could not compile NSIS'
     if (!$Baseline) {
         # Exercise the real close-only extraction, nsExec, and PowerShell compiler.
@@ -256,7 +270,7 @@ try {
     }
 } finally {
     if ((Test-Path -LiteralPath $key) -and $key.StartsWith('HKCU:\Software\CageInstallerTests\') -and (Split-Path $key -Leaf) -eq $id) {
-        Remove-Item -LiteralPath $key
+        Remove-Item -LiteralPath $key -Recurse -Force
     }
     $env:CLAUDE_CAGE_CONFIG = $previousConfig
     $reports | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $root 'results.json')

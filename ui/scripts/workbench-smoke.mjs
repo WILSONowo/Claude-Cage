@@ -23,25 +23,19 @@ try {
     .getByRole("button", { name: "启动 Cage 环境", exact: true })
     .click();
   await page
-    .getByRole("heading", { name: "新建对话", exact: true })
+    .getByRole("heading", { name: "Cage 环境已就绪", exact: true })
     .waitFor();
   await page
     .getByRole("button", { name: "添加项目", exact: true })
     .click();
   await page.getByRole("button", { name: "添加本机项目…", exact: true }).click();
   await page.getByRole("button", { name: "选择文件夹…", exact: true }).click();
-  await page.waitForFunction(
-    (path) => document.getElementById("project-path")?.value === path,
-    state.chosenFolder,
-  );
-  assert.equal(
-    await page.getByLabel("新项目文件夹", { exact: true }).inputValue(),
-    state.chosenFolder,
-  );
+  const chosen = page.getByRole("list", { name: "已绑定文件夹" }).getByText(state.chosenFolder, { exact: true });
+  await chosen.waitFor();
   state.failJob = true;
   await page
     .getByRole("dialog")
-    .getByRole("button", { name: "打开项目", exact: true })
+    .getByRole("button", { name: "创建项目", exact: true })
     .click();
 
   await page
@@ -49,22 +43,19 @@ try {
     .getByRole("alert")
     .filter({ hasText: "项目文件夹连接失败" })
     .waitFor();
-  assert.equal(
-    await page.getByLabel("新项目文件夹", { exact: true }).inputValue(),
-    state.chosenFolder,
-  );
+  assert.ok(await chosen.isVisible());
   assert.ok(state.settings.workspace.endsWith(".claude-cage-workspace"));
   state.failJob = false;
   await page
     .getByRole("dialog")
-    .getByRole("button", { name: "打开项目", exact: true })
+    .getByRole("button", { name: "创建项目", exact: true })
     .click();
 
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   assert.equal(state.settings.workspace, state.chosenFolder);
   await page.reload();
   await page
-    .getByRole("heading", { name: "新建对话", exact: true })
+    .getByRole("heading", { name: "Cage 环境已就绪", exact: true })
     .waitFor();
   await page
     .getByRole("region", { name: "项目 design-lab", exact: true })
@@ -88,7 +79,7 @@ try {
   assert.equal(await page.getByText("最近项目", { exact: true }).count(), 0);
   checks.push("真实目录列表刷新读回、不使用本地历史、项目打开失败保留路径");
   await page
-    .getByRole("heading", { name: "新建对话", exact: true })
+    .getByRole("heading", { name: "Cage 环境已就绪", exact: true })
     .waitFor();
   await page
     .getByRole("button", { name: "在 design-lab 新建终端", exact: true })
@@ -104,7 +95,7 @@ try {
   const actions = page.getByRole("group", { name: "终端 1 的操作", exact: true });
   await terminalTab.hover();
   await actions.waitFor();
-  await page.getByRole("button", { name: /^(首页|新建对话)$/ }).hover();
+  await page.locator(".sidebar-brand").hover();
   await actions.waitFor({ state: "hidden" });
   await terminalTab.focus();
   // WebKit's default keyboard mode skips buttons when tabbing. The tab's
@@ -116,7 +107,7 @@ try {
   const renameButton = actions.getByRole("button", { name: "重命名", exact: true });
   const beforeHover = (await terminalTab.boundingBox()).width;
   await renameButton.hover();
-  assert.equal(await renameButton.getAttribute("title"), "重命名");
+  await page.getByRole("tooltip", { name: "重命名" }).waitFor();
   assert.equal((await terminalTab.boundingBox()).width, beforeHover, "action hover preserves terminal title width");
   await renameButton.click();
   await page.getByLabel("标签名称").fill("开发终端");
@@ -133,7 +124,8 @@ try {
     .click({ button: "right" });
   await page.getByRole("menuitem", { name: "置顶标签", exact: true }).click();
   assert.equal(await tabs().getByRole("tab").first().innerText(), "本地预览");
-  await page.getByRole("button", { name: "打开 design-lab 的编辑器", exact: true }).click();
+  await page.getByRole("button", { name: "design-lab 的操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: "打开文件", exact: true }).click();
   await page
     .getByRole("tab", { name: "文件 · design-lab", exact: true })
     .waitFor();
@@ -213,7 +205,7 @@ try {
   await shot("settings");
   await page.getByRole("radio", { name: /^客机原生快捷键/ }).check();
   await page
-    .getByRole("button", { name: "关闭设置", exact: true })
+    .locator("#settings-back")
     .first()
     .click();
   await page.getByRole("dialog", { name: "放弃尚未保存的修改？" }).waitFor();
@@ -239,7 +231,7 @@ try {
     .getByRole("region", { name: "设置", exact: true })
     .waitFor({ state: "hidden" });
   assert.equal(state.settings.keyboard, "native");
-  assert.equal(state.terminalConnections, connections);
+  assert.equal(state.terminalConnections, connections + 1, "returning from settings resumes the visible terminal stream once");
   await settings();
   assert.equal(
     await page.getByRole("radio", { name: /^客机原生快捷键/ }).isChecked(),
@@ -257,7 +249,7 @@ try {
     .click();
   assert.equal("proxy_url" in state.settings, false);
   checks.push(
-    "设置草稿离开确认、保存失败保留输入、保存成功读回、后台终端连接保留、重启取消",
+    "设置草稿离开确认、保存失败保留输入、保存成功读回、返回后恢复原终端、重启取消",
   );
   await page.setViewportSize({ width: 820, height: 558 });
   await shot("settings-minimum");
@@ -270,17 +262,17 @@ try {
   await page.getByRole("button", { name: "时区与语言", exact: true }).click();
   await shot("settings-region-minimum");
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "放弃修改", exact: true }).click();
+  await page.getByRole("dialog", { name: "放弃尚未保存的修改？" }).getByRole("button", { name: "放弃修改", exact: true }).click();
   await page
     .getByRole("button", { name: "添加项目", exact: true })
     .click();
   await page.getByRole("button", { name: "添加本机项目…", exact: true }).click();
   await page
-    .getByLabel("新项目文件夹", { exact: true })
+    .getByLabel("添加文件夹", { exact: true })
     .fill("/Users/shihao/Projects/another-project");
   await page
     .getByRole("dialog")
-    .getByRole("button", { name: "打开项目", exact: true })
+    .getByRole("button", { name: "创建项目", exact: true })
     .click();
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   assert.equal(
@@ -325,9 +317,11 @@ try {
     3,
   );
   assert.equal(await tabs().getByRole("tab").count(), 2);
-  await page.getByRole("button", { name: "打开 another-project 的编辑器", exact: true }).click();
+  await page.getByRole("button", { name: "another-project 的操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: "打开文件", exact: true }).click();
   await tabs().getByRole("tab", { name: "文件 · another-project", exact: true }).waitFor();
-  await page.getByRole("button", { name: "打开 design-lab 的编辑器", exact: true }).click();
+  await page.getByRole("button", { name: "design-lab 的操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: "打开文件", exact: true }).click();
   await tabs()
     .getByRole("tab", { name: "文件 · design-lab", exact: true })
     .waitFor();

@@ -6,9 +6,11 @@
 
 <img src="assets/claude-cage-character.png" alt="Claude Cage" width="320" />
 
-[![Release](https://img.shields.io/github/v/release/Lee-xeo/Claude-Cage?include_prereleases)](https://github.com/Lee-xeo/Claude-Cage/releases) [![CI](https://github.com/Lee-xeo/Claude-Cage/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Lee-xeo/Claude-Cage/actions/workflows/ci.yml) [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Lee-xeo/Claude-Cage?include_prereleases)](https://github.com/Lee-xeo/Claude-Cage/releases) [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 <a href="https://trendshift.io/repositories/339051#achievements"><img src="https://trendshift.io/api/badge/trendshift/repositories/339051/daily?language=Go" alt="Trendshift — Go Repository of the Day" width="250" height="55" /></a> <a href="https://trendshift.io/repositories/339051#achievements"><img src="https://trendshift.io/api/badge/trendshift/repositories/339051/weekly?language=Go" alt="Trendshift — Go Repository of the Week" width="250" height="55" /></a>
+
+<a href="https://trendshift.io/repositories/339051#achievements"><img src="https://trendshift.io/api/badge/trendshift/repositories/339051/daily" alt="Trendshift — Repository of the Day" width="250" height="55" /></a> <a href="https://trendshift.io/repositories/339051#achievements"><img src="https://trendshift.io/api/badge/trendshift/repositories/339051/weekly" alt="Trendshift — Repository of the Week" width="250" height="55" /></a>
 
 **[መርበብ ሓበሬታ ፕሮጀክት](https://claude-cage.com/) · [ነቲ መተግበሪ ኣውርድ](https://claude-cage.com/ti/#download) · [ምጅማር](docs/getting-started.md) · [FAQ](docs/troubleshooting.md) · [መምርሒ ኣጠቓቕማ (ብቻይንኛ)](https://claude-cage.com/docs/)**
 
@@ -16,11 +18,23 @@
 
 </div>
 
+## ፍልስፍና ንድፊ
+
+1. **Claude ባዕሉ ድሑን እዩ፣ እንተኾነ መሓውር ምክያዱ (harness)ን ተዛመድቲ ፕሮግራማቱን ኣይኮኑን** — Claude Code፣ Claude Desktop፣ ከምኡ’ውን ኣብ መርበብ መዳህሰሲ ዝረኽቦም ኢመይላት፣ ገጻትን ምልክታት ከባቢን ሓዊሱ።
+2. **ብድሕንነት ዓቕሚ Claude ንምጥቃም ብተለምዶ ክልተ መገድታት ኣለዉ፡ reverse proxy ወይ ርሑቕ ምቁጽጻር** — ንClaude ካብ ሰርቨር ኣውጺእካ ብቐጥታ ኣብ ኣአንጋዲ ምክያድ፣ ወይ ኣብ ዝተነጸለ ከባቢ ኣቐሚጥካ ንኣአንጋዲ ብዝተቖጻጸረ መገዲ ከም ዝጥቀም ምግባር። እቲ ካልኣይ ዝያዳ ድሑንን ምስ ሕጊ ዝሰማማዕን ምዃኑ ንኣምን።
+3. **ስለዚ ቀንዲ ሓሳብ Cage ንተዛመድቲ ፕሮግራማት Claude ቀሊል ናይ ቦታዊ ዝተነጸለ ከባቢ ምፍጣርን ብመደበኛ MCP ፕለጊናት ኣቢሉ Claude ንኮምፒውተርካ ብድሕንነትን ቁጽጽርን ከም ዝጥቀም ምግባርን እዩ** — ግልጺ ፍቓዳትን ምርግጋጽ ተጠቃሚን ስለ ዘለዎ ካብ ቀጥታዊ SSH ዝያዳ ድሑን እዩ።
+
+በዚ መገዲ Cage ሰለስተ ሸቶታት ብሓደ እዋን የዐውት፦
+
+- **ነቲ ሓደገኛ ዓጺኻ ነቲ ጠቓሚ ዓቕሚ ምኽፋት።** ወይዘሮ Claude ኣብ ውሽጢ Cage ኣብ ልዕሊ ንእሽቶ ዕንቅርቢታ ብምቾት ተቐሚጣ ኢዳ ናብ ወጻኢ ብምዝርጋሕ ስራሕ ትፍጽም — ኣብ ውሽጢ Cage ምሉእ ቤት ጽሕፈት ካብ ሓድሽ ምህናጽ ኣየድልን።
+- **ብዕዳጋ ፕለጊን ኣቢልካ ምስ ክፉት ምንጪ ማሕበረሰብ ዝተፈለየ ምትሕብባር።** ኣብ ክፉት [ዕዳጋ ፕለጊን (cage-plugins)](https://github.com/Lee-xeo/cage-plugins) **ፕለጊን = MCP + ምስፋሕ** እዩ፡ MCP ንClaude ዓቕሚ ይህብ፣ ምስፋሕ ድማ ንCage የመዓራሪ። ማሕበረሰብ ንዝርዝር Issue ናይ Cage ከየጻበበ ኣብ ዕዳጋ ፕለጊን ይሳተፍ፣ ጉጅለ Cage ድማ ኣብ ቀንዲ ከባቢን መርበብን የትኩር።
+- **ሕጋዊ፣ ድሑን፣ ቀሊል፣ ቦታዊ፣ ትሑት ወጻኢን ብሓደ ጠውቂ ንኣጠቓቕማ ድሉውን።** ውስብስብ ብዙሕ ስርዓተ ክወና ጋሻታት ምሕላው፣ ዓቕሚ Claude ከይድረት ምፍራሕ ወይ ክቡር ወጻኢ ክላውድን ስግኣት ዳታን ኣየድልን — ኩሉ ኣብ ናይ ገዛእ ርእስኻ ኮምፒውተር ብጽቡቕ ይፍጸም።
+
 ## ብAnthropic ተሰላቺና
 
-ከም ተራ ተጠቀምቲ ምስ ክላውድ ጥራይ ክንዛረብን ክንተሓባበርን እንደሊ፡ ብዛዕባ እገዳ ኣካውንትን ፋይናንሳዊ ክሳራን እናተጨነቕና፡ ንVPS instances፡ ናይ መርበብ ሓበሬታ ኣሰር ኣጻብዕቲ ፕሮፋይላት፡ ከምኡ’ውን ናይ ከባቢ ምፍታሽ ምውቃር ደኺምና ኣለና። ነቕርብ **Claude Cage** — **ንኣጠቓቕማ ድሉው ዝኾነ ናይ ዴስክቶፕ መተግበሪ: ናይ ገዛእ ርእስኻ ናይ መርበብ ፕሮክሲ ምውቃርን ነቲ ዝተነጸለ ከባቢኻ፣ ናይ ሰዓት ዞባኻ፣ ቋንቋኻን ከባብያኻ ምፍታሽ ኣብ ሓደ ቦታ ኣመሓድርን።**
+ከም ተራ ተጠቀምቲ ምስ ክላውድ ጥራይ ክንዛረብን ክንተሓባበርን እንደሊ፡ ብዛዕባ እገዳ ኣካውንትን ፋይናንሳዊ ክሳራን እናተጨነቕና፡ ንVPS instances፡ ናይ መርበብ ሓበሬታ ኣሰር ኣጻብዕቲ ፕሮፋይላት፡ ከምኡ’ውን ናይ ከባቢ ምፍታሽ ምውቃር ደኺምና ኣለና። **Claude Cage** ነቕርብ — **ንኣጠቓቕማ ድሉው ዝኾነ ናይ ዴስክቶፕ መተግበሪ: ናይ ገዛእ ርእስኻ ናይ መርበብ ፕሮክሲ ኣዋቅርን ቀሊል ዝተነጸለ ከባቢኻ፣ ዞባ ሰዓትካ፣ ቋንቋኻ፣ ምፍታሽ ከባቢኻን ፕለጊናትካን ኣብ ሓደ ቦታ ኣመሓድር።**
 
-Claude Cage ተርሚናል፣ መርበብ መዳህሰሲ፣ ኣርታዒን ወግዓዊ Claude Desktopን ኣብ ሓደ ዝተፈልየ ናይ ስራሕ ቦታ የዋህድ። ኣብ Mac ናይ macOS ቨርቹዋል ማሽን፣ ኣብ ዝሰማማዕ Windows ኮምፒውተር Windows፣ ወይ ቀሊል Linux ተጠቐም። ዝመረጽካዮም ፕሮጀክትታት ኣካፍል፣ መርበብ ብተናጻል ኣመሓድር፣ ምስ ናይ ገዛእ ርእስኻ ሰርቨር ብSSH ተራኸብ፣ ካብ ስልኪ ስራሕ ቀጽል። ቀንዲ ባህርያት፦
+Claude Cage ተርሚናል፣ መርበብ መዳህሰሲ፣ ኣርታዒ፣ ወግዓዊ Claude Desktopን ዕዳጋ ፕለጊንን ኣብ ሓደ ዝተፈልየ ናይ ስራሕ ቦታ የዋህድ። ኣብ macOS፣ Windows ን Linux ን ሓደ ዓይነት ቀሊል Debian 13 ከባቢ ይጥቀም። ዝመረጽካዮም ፕሮጀክትታት ኣካፍል፣ መርበብ ብተናጻል ኣመሓድር፣ ብፕለጊናት መሳርሒታት ኮምፒውተርካ ብድሕንነት ተጠቐም፣ ምስ ናይ ገዛእ ርእስኻ ሰርቨር ብSSH ተራኸብ፣ ካብ ስልኪ ስራሕ ቀጽል። ቀንዲ ባህርያት፦
 
 - ካብቲ ኣአንጋዲ ዝተነጸሉ ቅጥዕታት መርበብ፤ Cage ንኹሉ ኣብ ውሽጢ ከባቢኡ ዝርከብ ትራፊክ መርበብ ብናይ ገዛእ ርእሱ ኔትወርክ ፕሮክሲ የመሓላልፎ
 - ካብቲ ኣአንጋዲ ዝተነጸለ ቅጥዕታት ኣሰር ኣጻብዕቲ መርበብ ሓበሬታ፡ ዞባ ሰዓትን ቋንቋን ሓዊሱ፡ ምስ ኣውቶማቲክ ምትእስሳር ናብቲ ናይ መርበብ ፕሮክሲ IP ቦታ
@@ -41,8 +55,10 @@ Claude Cage ተርሚናል፣ መርበብ መዳህሰሲ፣ ኣርታዒን �
 
 ## ብCage እንታይ ክትገብር ትኽእል
 
+- **Claude Code ካብ ተርሚናል ኮምፒዩተርኩም ተጠቐሙ (v0.2.2)።** `cage login` ናብ ናይ Claude መለያኹም ንምእታው መርበብ መዳህሰሲ Cage ይኸፍት። ኣብ ማህደር እቲ ፕሮጀክት `cage claude` ምስ እተካይዱ፣ እቲ ማህደር ምስ Cage ይካፈልን ብነባሪ ሕሳብኩም ሓድሽ ክፍለ ግዜ ይጅምርን። ንሓደ ሕሳብ `sarah` ኢልኩም ምስ እትሰምይዎ፣ `cage sarah` ነዛ ግዜ ጥራይ በቲ ሕሳብ ይጥቀም። `cage` ጥራይ ምስ እትጽሕፉ ሓገዝ ይረአ። `cage start` ነቲ ናይ Cage ኣገልግሎትን ነታ ኣብ ኮምፒዩተርኩም ዘላ ቨርቹዋል ማሽንን ኣብ ድሕረ ባይታ የበግስ፣ እቲ ናይ ስራሕ ከባቢ ድሉው ክሳብ ዝኸውን ድማ ይጽበ። `cage up` ነቲ ናይ Cage ዴስክቶፕ መተግበሪ ይኸፍቶ ወይ ነቲ ክፉት መስኮቱ ናብ ቅድሚት የምጽኦ። Cage ካብ ተርሚናል ንምሕዳስ `cage update` ኣካይዱ። ናይ v0.2.2 npm ጥቕሊ ምስ ተዘርግሐ፣ ብ`npm install -g claude-cage` ክትጽዕንዎ ትኽእሉ። [ትእዛዛትን ኣብነታትን](docs/guide/workbench.md#在本机终端使用-claude-code)
 - **ኣብ ሓደ መስኮት ስራሕ።** ኣብቲ ተርሚናል ክላውድ ኮድ ኣካይድ፣ ኣብ ኤዲተር ለውጢ ዳግም፣ ከምኡ’ውን ኣገልግሎታት ቅድመ-ምርኢትን ንምእታውን ንCage ዳህሳሲ ተጠቐም።
-- **ኣብ ዝለመድካዮ ስርዓት ኣማዕብል።** macOS፣ Windows ወይ Linux ናይ ጋሻ ስርዓት ምስ ተዛማዲ መሳርሒታት ምረጽ፤ ወይ ናይ ኣአንጋዲ ስርዓት ብምቕዳሕ ጽሩይን ነጻን ከባቢ ፍጠር። [ናይ ጋሻ ስርዓት ምምራጽ](docs/guide/guest-systems.md)
+- **ብዕዳጋ ፕለጊን ኩሉ ዓቕሚ ክፈት።** ክፉት [ዕዳጋ ፕለጊን (cage-plugins)](https://github.com/Lee-xeo/cage-plugins) ብ«ፕለጊን = MCP + ምስፋሕ» ንClaude መሳርሒታት ኮምፒውተርካ (ስክሪንን ኪቦርድ/ማውስን፣ ሰነዳት Office፣ Blender፣ ትእዛዛት) ብግልጺ ፍቓድን ምርግጋጽን ከም ዝጥቀምን ንCage ዝተፈለዩ ገጻት ከም ትውስኽን ይገብር። [መምርሒ ፕለጊን](docs/guide/plugins.md) · [መግለጺ ልምዓት](docs/plugins.md)
+- **ኣብ ኩሉ መድረኻት ሓደ ቀሊል ከባቢ።** Cage ኣብ macOS፣ Windows ን Linux ን ውስብስብ ብዙሕ ጋሻ ስርዓታት ከይሓለወ ነቲ ሓደ ቀሊል Debian 13 ከባቢ ምስ ተመሳሳሊ መሳርሒታትን ኣሰራርሓን ይጥቀም። [Debian ከባቢ](docs/guide/guest-systems.md)
 - **ነቲ እተካፍሎ ተቖጻጸሮ።** እቲ ነባሪ ናይ ስራሕ ቦታን ብግልጺ ዝተኸፍቱ ናይ ፕሮጀክት ማህደርን ጥራይ እዮም ዝካፈሉ። ናይቲ ኣአንጋዲ ናይ Claude መእተዊ ኩነታት፣ ናይ መርበብ ሓበሬታ ፕሮፋይላትን SSH መፍትሕታትን ብኣውቶማቲክ ኣይኣትዉን እዮም።
 - **ኩነታት መርበብካ ርአ።** ኣብ ውሽጢ ዝተሃንጸ ምሕደራ ፕሮክሲ መርበብ ምዝገባታት ከተእቱ፣ መወዳእታ ነጥብታት ክትመርጽን መውጽኢ IP ክትምርምርን የኽእለካ። እቲ ከባቢ ክሳብ ወሳኒ ምፍታሽ ዝሓልፍ ካብ መስመር ወጻኢ ይጸንሕ። እቲ ናይ መርበብ ፕሮክሲ እንተዘይተረኺቡ፡ ናብ ቀጥታዊ ምትእስሳር ዝኾነ ምምላስ የለን።
 - **ኣብ ዝቕጽል ግዜ ቀጽል።** መሳርሒታት፡ ፋይላትን ናይ ምእታው ኩነታትን ኣብቲ ቨርቹዋል ዲስክ ይጸንሑ። መስኮት ምስ ዓጸኻ ናይ ድሕረ ባይታ ዕማማት ክቕጽሉ ይኽእሉ።
@@ -56,20 +72,22 @@ Claude Cage ተርሚናል፣ መርበብ መዳህሰሲ፣ ኣርታዒን �
 ነዚ ሕቶ ናብ AI ወኪልካ ስደዶ (codex, dsh, workbuddy — ምናልባት ክላውድ ኮድ ኣይኮነን 😁):
 
 ```markdown
-ንኽተክል ሓግዙኒ። https://github.com/Lee-xeo/Claude-Cage ከምኡ’ውን ናይ Cage መርበብ ፕሮክሲ ኣብቲ ናተይ ከባብያዊ ክላሽ ምትካል xxx መወዳእታ ነጥቢ ንኽጥቀም ምውቃር።
+ካብ https://github.com/Lee-xeo/Claude-Cage እቲ ሓድሽ ምንጪ ኮድ ኣምጽእ፣ ሃንጾ፣ ጠቕሊልካ ኣትክሎ። ነቲ ናብ [መንገዲ ፋይል] ዝሰደድክዎ ቅጥዒ ኖድ ናብ Cage ኣእትዎ። ሰንሰለት ፕሮክሲ እንተተጠቒመ፣ መጀመርታ ነቲ መተሓላለፊ ኖድ፣ ቀጺልካ ነቲ መውጽኢ ኖድ ኣዋቕር። ናይ መውጽኢ ህዝባዊ IP ምስ [ትጽቢት ዝግበረሉ IP] ከም ዝሰማማዕ ኣረጋግጽ። ንብምሉኡ ሂደት ተኸታተል፣ ጸገማት ብቐጥታ ኣርም፣ እንተድልዩ ድማ ምስምማዕ ንምምሕያሽ ኣብ ፕሮጀክቱ issue ኣቕርብ።
 ```
+
+Clash/Mihomo ወይ sing-box ኣብ ከባቢኻ ምትእስሳራት ዝቕበለሉ ኣድራሻ (ንኣብነት `127.0.0.1:7890`) ከም ናይ ላዕሊ ኖድ ክትጥቀመሉ ኣይከኣልን። [ሰንሰለት ፕሮክሲ ናብ Cage ምግዓዝ](docs/guide/network.md#把原客户端的代理链迁到-cage)
 
 ዘድልየካ ዘተኣማምን ናይ መርበብ ፕሮክሲ መወዳእታ ነጥቢ ጥራይ እዩ። እዚ ፕሮጀክት ንዝኾነ ፕሮክሲ ወሃቢ ዘስፋሕፍሕ ኣይኮነን፤ ባዕልኻ ኣቕራቢ ክትረክብ ትኽእል ኢኻ፣ ንኣብነት ኣብ መርበብ ሓበሬታ Black Error ብምድላይ።
 
 ## ዳውንሎድ ምግባርን ምትካልን።
 
-Cage macOS፣ Windows እና Linux ይድግፍ፦ Apple Silicon ምስ macOS 14+፣ Windows 10 22H2 / 11 x64 እና Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Intel Mac፣ Windows ARM64 እና Linux ARM64 ገና ኣይድገፉን። [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+Cage macOS፣ Windows እና Linux ይድግፍ፦ Apple Silicon እና Intel Mac ምስ macOS 14+፣ Windows 10 22H2 / 11 x64 እና Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Windows ARM64 እና Linux ARM64 ገና ኣይድገፉን። [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. ነቲ መተግበሪ ኣውርድ: [macOS / Windows / Linux](https://claude-cage.com/ti/#download).
 2. macOS: ነቲ ናይ ምትካል ፓCage ከፊትካ ጎተቶ **Cage** ናብ... **መመልከቲታት**; ድሕሪኡ ካብ Applications ጀምር። Windows: [መምርሒ ምትካል](docs/windows.md#安装并开始工作) · Linux: [መምርሒ ምትካል](docs/linux.md#安装并开始工作).
 3. ናይ ገዛእ ርእስኻ ኔትወርክ ፕሮክሲ ንምውቃር፣ ነቲ ከባቢ ንምጅማርን ፕሮጀክት ንምኽፋትን ኣብ ውሽጢ ኣፕ ዘሎ መምርሒታት ተኸተል።
 
-መትከሊ ንናይ ስራሕ ቦታን ሞተር ፕሮክሲን የጠቓልል። Go፣ Node.js፣ Docker ወይ Clash ኣቐዲምካ ምትካል ኣየድልን። ኣከባቢ ክትፈጥር ከለኻ ናይ ጋሻ ስርዓትን መኽዘኒ ቦታን ምረጽ፣ ወግዓዊ ምስልን መሳርሒታትን ኣዳሉ። Cage ፍቓድ ስርዓት፣ ኣገልግሎት ፕሮክሲ ወይ ሕሳብ Claude ኣይህብን።
+መትከሊ ንናይ ስራሕ ቦታን ሞተር ፕሮክሲን የጠቓልል። Go፣ Node.js፣ Docker ወይ Clash ኣቐዲምካ ምትካል ኣየድልን። ኣከባቢ ክትፈጥር ከለኻ መኽዘኒ ቦታ ምረጽ፤ Cage ናይ Debian 13 ምስልን ናይ ምምዕባል መሳርሒታትን የውርድ። Cage ኣገልግሎት ፕሮክሲ ወይ ሕሳብ Claude ኣይህብን።
 
 ምንጪ ኮድን መትከልታትን ንህዝቢ ክፉት እዮም። መዘኻኸሪ ስሪትን ቼክሳምን ኣብ [Releases](https://github.com/Lee-xeo/Claude-Cage/releases) ተወከስ።
 
@@ -85,7 +103,7 @@ macOS እና ዝተፈረሙ Windows ስሪቶች ብዝተመርጸ ፕሮክ�
 
 ### 2. ከባቢ ምጅማር
 
-ኣብ መጀመርታ ናይ ጋሻ ስርዓት ወይ ናይ ኣአንጋዲ ስርዓት ምቕዳሕን ናይ መኽዘን ቦታን ምረጽ። Cage ከባቢ ኣጀምር፣ ናይ ምጽዓንን ፍቓድን መምርሒ ተኸተል። ሂደትን ጌጋታትን ኣብ ዝርዝር ስራሕ ይርኣዩ። ቀጻሊ ጅማሮታት ነቲ ከባቢ ይጥቀሙ።
+ኣብ መጀመርታ ናይ መኽዘን ቦታ ምረጽ። Cage ከባቢ ኣጀምር፣ ናይ ምጽዓንን ፍቓድን መምርሒ ተኸተል። ሂደትን ጌጋታትን ኣብ ዝርዝር ስራሕ ይርኣዩ። ቀጻሊ ጅማሮታት ነቲ ከባቢ ይጥቀሙ።
 
 ### 3. ፕሮጀክት ከፊትና ክላውድ ኣካይድ
 
@@ -106,7 +124,7 @@ macOS እና ዝተፈረሙ Windows ስሪቶች ብዝተመርጸ ፕሮክ�
 
 | ዕማምካ | ካብዚ ጀምር |
 |---|---|
-| macOS / Windows / Debian / Ubuntu 22.04 | [ናይ ጋሻ ስርዓት ምምራጽ](https://claude-cage.com/docs/guest-systems/) |
+| Debian 13 | [Debian ከባቢ](https://claude-cage.com/docs/guest-systems/) |
 | ኔትወርክ ፕሮክሲ ምትካል፡ ምውቃር፡ ናይ መጀመርታ ፕሮጀክትካ ድማ ክፈት | [ምጅማር](docs/getting-started.md) |
 | ናይ ምውራድ፣ ምጅማር፣ ምትእስሳርን ምእታውን ጸገማት ምፍታሕ | [FAQን ምሕዋይን](docs/troubleshooting.md) |
 | ቁጽጽር ቁልፊ ሰሌዳ፡ መልክዕ፡ ጽንዓት ዳታን ናይ ምውጻእ ባህሪን ተማሃር | [መዓልታዊ ኣጠቓቕማ](docs/getting-started.md#日常使用) |
@@ -115,10 +133,11 @@ macOS እና ዝተፈረሙ Windows ስሪቶች ብዝተመርጸ ፕሮክ�
 
 እቲ ፕሮጀክት ብቕልጡፍ ይምዕብል ኣሎ። ርእይቶ ንምክፋል ኣብቲ ናይ ማሕበረሰብ ጉጅለ ​​ተጸንበሩ፤ ሕብረተሰብ ዝሕልዉ ሰባት ድሉዋት እዮም።
 
-<p align="center">
-  <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ #2 · 1127457578" width="240" /></a>
-  <br />QQ #2 · 1127457578
-</p>
+| QQ group · 782087179 | WeChat |
+| :---: | :---: |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+
+[Telegram](https://t.me/claude_cage)
 
 ## መበቆልን ፍቓድን ምሃብ
 
@@ -141,6 +160,7 @@ Cage ናጻ ማሕበረሰባዊ ፕሮጀክት ኮይኑ ምስ ኣንትሮ�
 - [code-server](https://github.com/coder/code-server): እቲ ኣብ መርበብ ሓበሬታ ዝተመርኮሰ ናይ ኮድ ኣርታዒ።
 - [AIO Sandbox](https://github.com/agent-infra/sandbox): መወከሲታት ንሃዋህው ስራሕን ዲዛይን ምትእስሳርን.
 - [claude-switcher](https://github.com/YOURSJEYO/claude-switcher) ከምኡ’ውን... [Claude-Guardian](https://github.com/DUNHKpcc/Claude-Guardian): መወከሲታት ንናይ መርበብ ምፍታሽን ናይ ድሕነት መርመራታትን።
+- [claude-post-ban-cleanup](https://github.com/l2461090/claude-post-ban-cleanup): ንትኽክለኛ ቆጸራ፣ ንሓለዋ ዳታን ክምለስ ንዝኽእል ምጽራይ መሸጎጫን መወከሲ፤ Cage ብናጻ ኣተግቢሩዎ።
 
 
 <a href="https://www.star-history.com/?repos=Lee-xeo%2FClaude-Cage&amp;type=date">

@@ -3,6 +3,8 @@ package workbench
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"reflect"
@@ -83,13 +85,10 @@ func TestProxyImportAPIReportsPartialSuccessAndProtectsRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	response := strings.Split(content, " - {name: unsupported")[0]
-	fetchProxySource = func(_ context.Context, client *http.Client, _ string) ([]byte, string, error) {
-		if reflect.TypeOf(client.Transport) != reflect.TypeOf(managedproxy.BootstrapClient().Transport) {
-			t.Errorf("manual refresh used %T instead of the host network transport", client.Transport)
-		}
+	fetchProxySource = func(context.Context, *http.Client, string) ([]byte, string, error) {
 		return []byte(response), "", nil
 	}
-	if job := mutate("refresh", proxyInput{ID: src.ID}); job.Error != "" {
+	if job := mutate("refresh", proxyInput{ID: src.ID, HostDownload: true}); job.Error != "" {
 		t.Fatal(job.Error)
 	}
 	before, _ := managedproxy.Load(s.profile)
@@ -97,46 +96,12 @@ func TestProxyImportAPIReportsPartialSuccessAndProtectsRefresh(t *testing.T) {
 		t.Fatal("successful refresh retained stale skipped-node report")
 	}
 	response = strings.Replace(content, "mport: 35000-39000", "mport: invalid", 1) + " - {name: spare, type: http, server: example.com, port: 8080}\n"
-	if job := mutate("refresh", proxyInput{ID: src.ID}); !strings.Contains(job.Error, "hopping") || !strings.Contains(job.Error, "mport") || strings.Contains(job.Error, "private-") {
+	if job := mutate("refresh", proxyInput{ID: src.ID, HostDownload: true}); !strings.Contains(job.Error, "hopping") || !strings.Contains(job.Error, "mport") || strings.Contains(job.Error, "private-") {
 		t.Fatal("refresh did not identify the skipped active exit safely", job.Error)
 	}
 	after, _ := managedproxy.Load(s.profile)
 	if !reflect.DeepEqual(after.Sources[1].Nodes, before.Sources[1].Nodes) || after.Selected != before.Selected || !reflect.DeepEqual(after.Chain, before.Chain) || !after.Sources[1].Updated.Equal(before.Sources[1].Updated) || after.Sources[1].Error == "" {
 		t.Fatal("failed refresh changed the last working nodes or route")
-	}
-}
-
-func TestSubscriptionImportUsesHostWithoutAnActiveProxy(t *testing.T) {
-	s := testServer(t)
-	cfg, err := loadConfig(s.configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ProxyRevision = ""
-	if err := writePrivate(s.configPath, cfg); err != nil {
-		t.Fatal(err)
-	}
-	oldValidate, oldFetch := validateProxyCore, fetchProxySource
-	t.Cleanup(func() { validateProxyCore, fetchProxySource = oldValidate, oldFetch })
-	validateProxyCore = func(_ context.Context, profile string, p managedproxy.Store) error {
-		_, err := p.Runtime(profile)
-		return err
-	}
-	calls := 0
-	fetchProxySource = func(_ context.Context, client *http.Client, _ string) ([]byte, string, error) {
-		calls++
-		if reflect.TypeOf(client.Transport) != reflect.TypeOf(managedproxy.BootstrapClient().Transport) {
-			t.Errorf("unexpected subscription transport %T", client.Transport)
-		}
-		return []byte("proxies: [{name: test, type: http, server: example.com, port: 443}]"), "", nil
-	}
-	for _, legacy := range []bool{false, true} {
-		if err := s.changeProxy("import", proxyInput{Name: "test", URL: "https://example.com/sub", HostDownload: legacy}, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if calls != 2 {
-		t.Fatalf("got %d downloads, want 2", calls)
 	}
 }
 
@@ -180,6 +145,104 @@ func TestProxyImportAndRefreshUseBundledCoreValidation(t *testing.T) {
 	}
 }
 
+// #1097: the endpoint behind both the UI and the Agent's proxy.import hands a
+// VLESS XHTTP node to core validation, and a core rejection saves nothing.
+const xhttpImport = `proxies: [{name: xhttp, type: vless, server: example.com, port: 443, uuid: 00000000-0000-4000-8000-000000000000, tls: true, servername: example.com, network: xhttp, xhttp-opts: {mode: stream-one, path: /private-path%s}}]`
+
+func TestProxyImportAPIValidatesVLESSXHTTPWithCore(t *testing.T) {
+	s := testServer(t)
+	cfg, _ := loadConfig(s.configPath)
+	cfg.ProxyRevision = ""
+	if err := writePrivate(s.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	oldValidate := validateProxyCore
+	t.Cleanup(func() { validateProxyCore = oldValidate })
+	validated := 0
+	validateProxyCore = func(_ context.Context, profile string, p managedproxy.Store) error {
+		if _, err := p.Runtime(profile); err != nil {
+			return err
+		}
+		var opts map[string]any
+		for _, src := range p.Sources {
+			for _, n := range src.Nodes {
+				if n.Name == "xhttp" && n.Config["network"] == "xhttp" {
+					opts, _ = n.Config["xhttp-opts"].(map[string]any)
+				}
+			}
+		}
+		if opts["mode"] != "stream-one" {
+			// Runs inside the import job goroutine, so report without t.Fatal.
+			t.Error("core validation did not receive the XHTTP node")
+			return errors.New("missing XHTTP node")
+		}
+		validated++
+		if _, invalid := opts["download-settings"]; invalid {
+			return errors.New("随附的 Mihomo 核心未通过配置校验")
+		}
+		return nil
+	}
+	importJob := func(content string) Job {
+		t.Helper()
+		body, _ := json.Marshal(proxyInput{Name: "xhttp", Content: content})
+		w := request(s, "POST", "/api/proxy/import", s.origin, string(body), true)
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if job := s.jobs.snapshot(); !job.Running {
+				return job
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("proxy import job did not finish")
+		return Job{}
+	}
+	before, _ := managedproxy.Load(s.profile)
+	if job := importJob(fmt.Sprintf(xhttpImport, ", download-settings: {path: /private-download}")); !strings.Contains(job.Error, "Mihomo") || strings.Contains(job.Error, "private-") {
+		t.Fatal("core rejection was not reported safely", job.Error)
+	}
+	if after, _ := managedproxy.Load(s.profile); len(after.Sources) != len(before.Sources) {
+		t.Fatal("core-rejected XHTTP source was saved")
+	}
+	if job := importJob(fmt.Sprintf(xhttpImport, "")); job.Error != "" {
+		t.Fatal(job.Error)
+	}
+	after, _ := managedproxy.Load(s.profile)
+	src := after.Sources[len(after.Sources)-1]
+	if validated != 2 || len(after.Sources) != len(before.Sources)+1 || len(src.Nodes) != 1 || len(src.Skipped) != 0 || src.Nodes[0].Config["network"] != "xhttp" {
+		t.Fatal("valid XHTTP node was not saved after core validation", validated, src.Skipped)
+	}
+}
+
+func TestProxyImportBundledCoreAcceptsValidAndRejectsInvalidXHTTP(t *testing.T) {
+	if os.Getenv("CAGE_PROXY_INTEGRATION") != "1" {
+		t.Skip("requires a test binary beside the bundled Mihomo")
+	}
+	s := testServer(t)
+	cfg, _ := loadConfig(s.configPath)
+	cfg.ProxyRevision = ""
+	if err := writePrivate(s.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := managedproxy.Load(s.profile)
+	err := s.changeProxy("import", proxyInput{Name: "xhttp", Content: fmt.Sprintf(xhttpImport, ", download-settings: {path: /private-download}")}, nil)
+	if err == nil || !strings.Contains(err.Error(), "Mihomo") || strings.Contains(err.Error(), "private-") {
+		t.Fatal("bundled core did not safely reject invalid XHTTP parameters", err)
+	}
+	if after, _ := managedproxy.Load(s.profile); !reflect.DeepEqual(after.Sources, before.Sources) {
+		t.Fatal("core-rejected XHTTP import changed saved sources")
+	}
+	if err := s.changeProxy("import", proxyInput{Name: "xhttp", Content: fmt.Sprintf(xhttpImport, "")}, nil); err != nil {
+		t.Fatal("bundled core rejected a valid XHTTP node", err)
+	}
+	after, _ := managedproxy.Load(s.profile)
+	if len(after.Sources) != len(before.Sources)+1 || after.Sources[len(after.Sources)-1].Nodes[0].Config["network"] != "xhttp" {
+		t.Fatal("valid XHTTP node was not saved")
+	}
+}
+
 func TestProxySourceDNSRefreshAndConflictPreserveSavedConfiguration(t *testing.T) {
 	s := testServer(t)
 	cfg, _ := loadConfig(s.configPath)
@@ -219,19 +282,39 @@ dns:
 	if !reflect.DeepEqual(saved, after) {
 		t.Fatal("failed conflicting import changed saved sources")
 	}
-	response = `proxies: [{name: dns-node, type: http, server: source-dns.example.test, port: 8080}]
+	// Refreshing with a wildcard node server + custom DNS fails validation and preserves the saved configuration.
+	response = `proxies: [{name: dns-node, type: http, server: '*.example.test', port: 8080}]
 dns:
-  proxy-server-nameserver: [https://resolver.example.test/dns-query#private-route]
+  proxy-server-nameserver: [https://replacement.example.test/dns-query]
 `
-	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: true}, nil); err == nil || strings.Contains(err.Error(), "private-route") {
-		t.Fatal("unsafe DNS refresh accepted or leaked", err)
+	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: true}, nil); err == nil {
+		t.Fatal("wildcard source DNS refresh was accepted")
 	}
 	after, _ = managedproxy.Load(s.profile)
 	current := after.Sources[len(after.Sources)-1]
 	if !reflect.DeepEqual(src.NodeDNS, current.NodeDNS) || !reflect.DeepEqual(src.Nodes, current.Nodes) {
 		t.Fatal("failed DNS refresh replaced working configuration")
 	}
-	response = strings.Replace(response, "https://resolver.example.test/dns-query#private-route", "https://replacement.example.test:44443/dns-query", 1)
+	// Refreshing with fragmented/unsafe Clash DoH entries ignores them instead of failing refresh.
+	response = `proxies: [{name: dns-node, type: http, server: source-dns.example.test, port: 8080}]
+dns:
+  proxy-server-nameserver: ['https://resolver.example.test/dns-query#private-route', 'https://223.5.5.5/dns-query#skip-cert-verify=true']
+`
+	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: true}, nil); err != nil {
+		t.Fatalf("fragmented Clash DoH blocked refresh: %v", err)
+	}
+	after, _ = managedproxy.Load(s.profile)
+	if len(after.Sources[len(after.Sources)-1].NodeDNS) != 0 {
+		t.Fatalf("unsafe fragmented DNS was adopted: %v", after.Sources[len(after.Sources)-1].NodeDNS)
+	}
+	w = request(s, "GET", "/api/proxy", s.origin, "", true)
+	if strings.Contains(w.Body.String(), "private-route") {
+		t.Fatal("proxy status leaked ignored resolver fragment")
+	}
+	response = `proxies: [{name: dns-node, type: http, server: source-dns.example.test, port: 8080}]
+dns:
+  proxy-server-nameserver: [https://replacement.example.test:44443/dns-query]
+`
 	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: true}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -246,5 +329,39 @@ dns:
 	after, _ = managedproxy.Load(s.profile)
 	if len(after.Sources[len(after.Sources)-1].NodeDNS) != 0 {
 		t.Fatal("refresh did not remove old source DNS")
+	}
+}
+
+func TestSubscriptionImportUsesHostWithoutAnActiveProxy(t *testing.T) {
+	s := testServer(t)
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ProxyRevision = ""
+	if err := writePrivate(s.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	oldValidate, oldFetch := validateProxyCore, fetchProxySource
+	t.Cleanup(func() { validateProxyCore, fetchProxySource = oldValidate, oldFetch })
+	validateProxyCore = func(_ context.Context, profile string, p managedproxy.Store) error {
+		_, err := p.Runtime(profile)
+		return err
+	}
+	calls := 0
+	fetchProxySource = func(_ context.Context, client *http.Client, _ string) ([]byte, string, error) {
+		calls++
+		if reflect.TypeOf(client.Transport) != reflect.TypeOf(managedproxy.BootstrapClient().Transport) {
+			t.Errorf("unexpected subscription transport %T", client.Transport)
+		}
+		return []byte("proxies: [{name: test, type: http, server: example.com, port: 443}]"), "", nil
+	}
+	for _, legacy := range []bool{false, true} {
+		if err := s.changeProxy("import", proxyInput{Name: "test", URL: "https://example.com/sub", HostDownload: legacy}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("got %d downloads, want 2", calls)
 	}
 }

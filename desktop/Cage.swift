@@ -1,4 +1,6 @@
 import Cocoa
+import LocalAuthentication
+import CryptoKit
 import WebKit
 import UniformTypeIdentifiers
 import UserNotifications
@@ -22,6 +24,10 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     private var accountDeviceBusy = false
     private var expectedPort = 0
     private var allowQuit = false
+    private var bootstrapGeneration = 0
+    private var lastWebProcessTermination: Date?
+    private var webViewReloadNeeded = false
+    private var pendingQuitCompletion: ((Bool) -> Void)?
     private var nativeFilePanelOpen = false
     private var fileSelections: [String: (paths: [String], expires: Date)] = [:]
     private var clipboardGeneration = 0
@@ -40,6 +46,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     private var completeUpdateMenu: NSMenuItem!
     private var controllerNeedsUpdate = false
     private var appUpdater: CageAppUpdater!
+    private var desktopUpdateLock: CageUpdateLock?
 
     private struct DesktopEntry {
         let status: String
@@ -48,17 +55,76 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     }
 
     static func main() {
-        CageProfile.pinEnvironment()
-        if CommandLine.arguments.dropFirst().elementsEqual(["--store-trial-guest-password"]) {
-            do { try MacGuestLoginCredential.importFromPipe(); return }
-            catch { FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)); exit(1) }
+        let args = Array(CommandLine.arguments.dropFirst())
+        if args.first == "--cli-update" {
+            guard args.count == 1 else { exit(2) }
+            CageCLIUpdate.run()
         }
+        if args == ["--confirm-codex-network"] {
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            guard data.count <= 131072,
+                  let request = try? JSONDecoder().decode([String:String].self, from: data),
+                  let command = request["command"], let cwd = request["cwd"], let project = request["project"] else { exit(1) }
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            let reference = SHA256.hash(data: data).prefix(4).map { String(format: "%02x", $0) }.joined()
+            let alert = NSAlert()
+            alert.messageText = "允许 Codex 为这条命令使用网络？"
+            alert.informativeText = "项目「\(URL(fileURLWithPath: project).lastPathComponent)」。本次命令及其子进程可监听端口、连接网络。请核对完整命令及工作目录。请求编号 \(reference)"
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 165))
+            scroll.hasVerticalScroller = true
+            let details = NSTextView(frame: scroll.contentView.bounds)
+            details.isEditable = false
+            details.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+            details.isVerticallyResizable = true
+            details.textContainer?.widthTracksTextView = true
+            details.string = "工作目录　\(cwd)\n\n\(command)"
+            scroll.documentView = details
+            alert.accessoryView = scroll
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "验证并允许一次")
+            app.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertSecondButtonReturn else { exit(1) }
+            verifyCodexDecision("允许项目「\(URL(fileURLWithPath: project).lastPathComponent)」的 Codex 命令使用网络一次。请核对刚才查看的请求编号 \(reference)。")
+        }
+        if args.first == "--confirm-codex-app" {
+            guard args.count == 4, ["once", "always"].contains(args[3]) else { exit(1) }
+            let bundleID = args[2]
+            let project = String(URL(fileURLWithPath: args[1]).lastPathComponent.prefix(80))
+            let label = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+                .map { FileManager.default.displayName(atPath: $0.path) } ?? bundleID
+            let scope = args[3] == "always" ? "验证即同意 Codex 记住对此应用的授权，其他使用同一授权的会话也可能受益。" : "验证仅允许本次请求。"
+            verifyCodexDecision("授权 Codex 查看和操作「\(label)」(\(bundleID))。\(scope) 请求项目：\(project)")
+        }
+        CageProfile.pinEnvironment()
+        CageLanguage.refresh()
         NSSetUncaughtExceptionHandler { exception in CageDiagnostics.record("Uncaught native exception: \(exception.name.rawValue): \(exception.reason ?? "")\n\(exception.callStackSymbols.joined(separator: "\n"))") }
         let app = NSApplication.shared
         let delegate = CageApp()
+        do {
+            delegate.desktopUpdateLock = try CageUpdateLock(directory: Bundle.main.bundleURL, shared: true)
+            if UUID(uuidString: ProcessInfo.processInfo.environment["CAGE_UPDATE_CONFIRMATION"] ?? "") == nil {
+                try CageUpdateLock.checkInstaller(for: Bundle.main.bundleURL)
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = error is CageUpdateBusy ? "Cage 更新进行中" : "无法打开 Cage 工作台"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+            return
+        }
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         withExtendedLifetime(delegate) { app.run() }
+    }
+    private static func verifyCodexDecision(_ reason: String) -> Never {
+        let auth = LAContext()
+        auth.localizedCancelTitle = "拒绝"
+        guard auth.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { exit(1) }
+        auth.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { granted, _ in
+            exit(granted ? 0 : 1)
+        }
+        return withExtendedLifetime(auth) { dispatchMain() }
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let appearance = UserDefaults.standard.dictionary(forKey: "cage.windowAppearance") ?? [:]
@@ -66,7 +132,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         NSApp.appearance = mode == "system" ? nil : NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
         makeMenus()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = CageProfile.macGuestTrial ? "Cage macOS" : "Cage"
+        window.title = "Cage"
         window.titlebarAppearsTransparent = false
         window.backgroundColor = .windowBackgroundColor
         window.minSize = NSSize(width: 820, height: 580)
@@ -82,17 +148,6 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             window.center()
         }
         window.setFrameAutosaveName("CageMainWindow")
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
-        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "cage")
-        config.userContentController.addUserScript(WKUserScript(source: "window.cageNativeIMEAvailable = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        webView.allowsBackForwardNavigationGestures = false
-        webView.setValue(false, forKey: "drawsBackground")
-        webView.underPageBackgroundColor = .clear
         let content = window.contentView!
         backdrop = NSVisualEffectView(frame: content.bounds)
         backdrop.autoresizingMask = [.width, .height]
@@ -100,29 +155,28 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         backdrop.blendingMode = .behindWindow
         backdrop.state = .followsWindowActiveState
         content.addSubview(backdrop)
-        content.addSubview(webView)
+        installWebView()
         nativeInput = CageNativeInput(frame: .zero)
         nativeInput.configure(web: webView)
         content.addSubview(nativeInput)
-        NSLayoutConstraint.activate([webView.leadingAnchor.constraint(equalTo: content.leadingAnchor), webView.trailingAnchor.constraint(equalTo: content.trailingAnchor), webView.topAnchor.constraint(equalTo: content.topAnchor), webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)])
-        loading = NSTextField(wrappingLabelWithString: "正在启动 Cage…")
+        loading = NSTextField(wrappingLabelWithString: CageLanguage.text("正在启动 Cage…"))
         loading.font = NSFont.systemFont(ofSize: 15, weight: .medium)
-        loading.textColor = .labelColor
+        loading.textColor = NSColor(srgbRed: 54.0/255, green: 54.0/255, blue: 54.0/255, alpha: 1)
         loading.alignment = .center
         loading.maximumNumberOfLines = 4
         loading.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(loading)
-        retry = NSButton(title: "重试连接", target: self, action: #selector(retryConnection))
+        retry = NSButton(title: CageLanguage.text("重试连接"), target: self, action: #selector(retryConnection))
         retry.bezelStyle = .rounded
         retry.translatesAutoresizingMaskIntoConstraints = false
         retry.isHidden = true
         content.addSubview(retry)
-        completeUpdateButton = NSButton(title: "保存后停止环境并完成更新", target: self, action: #selector(completePendingUpdate))
+        completeUpdateButton = NSButton(title: CageLanguage.text("保存后停止环境并完成更新"), target: self, action: #selector(completePendingUpdate))
         completeUpdateButton.bezelStyle = .rounded
         completeUpdateButton.translatesAutoresizingMaskIntoConstraints = false
         completeUpdateButton.isHidden = true
         content.addSubview(completeUpdateButton)
-        existingEnvironmentButton = NSButton(title: "打开现有环境保存文件", target: self, action: #selector(openExistingEnvironment))
+        existingEnvironmentButton = NSButton(title: CageLanguage.text("打开现有环境保存文件"), target: self, action: #selector(openExistingEnvironment))
         existingEnvironmentButton.bezelStyle = .rounded
         existingEnvironmentButton.translatesAutoresizingMaskIntoConstraints = false
         existingEnvironmentButton.isHidden = true
@@ -148,45 +202,46 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         main.addItem(appItem)
         let appMenu = NSMenu(title: "Cage")
         appItem.submenu = appMenu
-        appMenu.addItem(withTitle: "关于 Cage", action: #selector(about), keyEquivalent: "")
-        appMenu.addItem(withTitle: "检查应用更新…", action: #selector(checkApplicationUpdate), keyEquivalent: "")
-        completeUpdateMenu = appMenu.addItem(withTitle: "完成待安装更新…", action: #selector(completePendingUpdate), keyEquivalent: "")
-        completeUpdateMenu.isHidden = true
+        appMenu.addItem(withTitle: CageLanguage.text("关于 Cage"), action: #selector(about), keyEquivalent: "")
+        appMenu.addItem(withTitle: CageLanguage.text("检查应用更新…"), action: #selector(checkApplicationUpdate), keyEquivalent: "")
+        completeUpdateMenu = appMenu.addItem(withTitle: CageLanguage.text("完成待安装更新…"), action: #selector(completePendingUpdate), keyEquivalent: "")
+        completeUpdateMenu.isHidden = !controllerNeedsUpdate
         appMenu.addItem(.separator())
-        if CageProfile.macGuestTrial {
-            appMenu.addItem(withTitle: "复制试用客机登录密码", action: #selector(copyGuestLoginPassword), keyEquivalent: "")
+        appMenu.addItem(withTitle: CageLanguage.text("设置…"), action: #selector(settings), keyEquivalent: ",")
+        if !CageProfile.clientOnly {
+            appMenu.addItem(withTitle: CageLanguage.text("安装终端命令…"), action: #selector(installTerminalCommand), keyEquivalent: "")
         }
-        appMenu.addItem(withTitle: "设置…", action: #selector(settings), keyEquivalent: ",")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "隐藏 Cage", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "显示全部", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: CageLanguage.text("隐藏 Cage"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: CageLanguage.text("显示全部"), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出 Cage…", action: #selector(requestQuit), keyEquivalent: "q")
-        let file = NSMenu(title: "文件")
-        file.addItem(withTitle: "打开项目…", action: #selector(openProject), keyEquivalent: "o")
+        appMenu.addItem(withTitle: CageLanguage.text("退出 Cage…"), action: #selector(requestQuit), keyEquivalent: "q")
+        let file = NSMenu(title: CageLanguage.text("文件"))
+        file.addItem(withTitle: CageLanguage.text("打开项目…"), action: #selector(openProject), keyEquivalent: "o")
         file.addItem(.separator())
-        file.addItem(withTitle: "新建网页", action: #selector(newTab), keyEquivalent: "t")
-        let terminal = file.addItem(withTitle: "新建终端", action: #selector(newTerminal), keyEquivalent: "\r")
+        file.addItem(withTitle: CageLanguage.text("新建网页"), action: #selector(newTab), keyEquivalent: "t")
+        let terminal = file.addItem(withTitle: CageLanguage.text("新建终端"), action: #selector(newTerminal), keyEquivalent: "\r")
         terminal.keyEquivalentModifierMask = [.command, .shift]
-        file.addItem(withTitle: "关闭当前标签", action: #selector(closeTab), keyEquivalent: "w")
+        file.addItem(withTitle: CageLanguage.text("关闭当前标签"), action: #selector(closeTab), keyEquivalent: "w")
         file.addItem(.separator())
-        file.addItem(withTitle: "关闭窗口（保留环境）", action: #selector(closeWindow), keyEquivalent: "")
-        let fileItem = NSMenuItem(title: "文件", action: nil, keyEquivalent: "")
+        file.addItem(withTitle: CageLanguage.text("重新加载界面"), action: #selector(reloadWorkbench), keyEquivalent: "")
+        file.addItem(withTitle: CageLanguage.text("关闭窗口（保留环境）"), action: #selector(closeWindow), keyEquivalent: "")
+        let fileItem = NSMenuItem(title: CageLanguage.text("文件"), action: nil, keyEquivalent: "")
         fileItem.submenu = file; main.addItem(fileItem)
-        let edit = NSMenu(title: "编辑")
-        edit.addItem(withTitle: "撤销", action: #selector(editUndo), keyEquivalent: "z")
-        let redo = edit.addItem(withTitle: "重做", action: #selector(editRedo), keyEquivalent: "z"); redo.keyEquivalentModifierMask = [.command, .shift]
+        let edit = NSMenu(title: CageLanguage.text("编辑"))
+        edit.addItem(withTitle: CageLanguage.text("撤销"), action: #selector(editUndo), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: CageLanguage.text("重做"), action: #selector(editRedo), keyEquivalent: "z"); redo.keyEquivalentModifierMask = [.command, .shift]
         edit.addItem(.separator())
-        edit.addItem(withTitle: "剪切", action: #selector(editCut), keyEquivalent: "x")
-        edit.addItem(withTitle: "复制", action: #selector(editCopy), keyEquivalent: "c")
-        edit.addItem(withTitle: "粘贴", action: #selector(editPaste), keyEquivalent: "v")
-        edit.addItem(withTitle: "全选", action: #selector(editSelectAll), keyEquivalent: "a")
-        let editItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: ""); editItem.submenu = edit; main.addItem(editItem)
-        let view = NSMenu(title: "窗口")
-        view.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        view.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-        view.addItem(withTitle: "进入全屏", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "")
-        let viewItem = NSMenuItem(title: "窗口", action: nil, keyEquivalent: ""); viewItem.submenu = view; main.addItem(viewItem)
+        edit.addItem(withTitle: CageLanguage.text("剪切"), action: #selector(editCut), keyEquivalent: "x")
+        edit.addItem(withTitle: CageLanguage.text("复制"), action: #selector(editCopy), keyEquivalent: "c")
+        edit.addItem(withTitle: CageLanguage.text("粘贴"), action: #selector(editPaste), keyEquivalent: "v")
+        edit.addItem(withTitle: CageLanguage.text("全选"), action: #selector(editSelectAll), keyEquivalent: "a")
+        let editItem = NSMenuItem(title: CageLanguage.text("编辑"), action: nil, keyEquivalent: ""); editItem.submenu = edit; main.addItem(editItem)
+        let view = NSMenu(title: CageLanguage.text("窗口"))
+        view.addItem(withTitle: CageLanguage.text("最小化"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        view.addItem(withTitle: CageLanguage.text("缩放"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        view.addItem(withTitle: CageLanguage.text("进入全屏"), action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "")
+        let viewItem = NSMenuItem(title: CageLanguage.text("窗口"), action: nil, keyEquivalent: ""); viewItem.submenu = view; main.addItem(viewItem)
         NSApp.mainMenu = main
         NSApp.windowsMenu = view
     }
@@ -206,15 +261,34 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         }
     }
     @objc private func about() {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CageVersion") as? String ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版本"
-        let status = controllerNeedsUpdate ? "\n当前连接旧后台；更新尚未完成。" : ""
-        NSApp.orderFrontStandardAboutPanel(options: [.applicationName:"Cage", .applicationVersion:version, .credits:NSAttributedString(string:"本机隔离编码工作区\n基于 agent-vm、Lima、Chromium、noVNC 与 xterm.js" + status)])
-    }
-    @objc private func copyGuestLoginPassword() {
-        do { try MacGuestLoginCredential.copyForLogin() }
-        catch { let alert = NSAlert(error: error); alert.beginSheetModal(for: window) }
+        let version = Bundle.main.object(forInfoDictionaryKey: "CageVersion") as? String ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? CageLanguage.text("开发版本")
+        let status = controllerNeedsUpdate ? "\n" + CageLanguage.text("当前连接旧后台；更新尚未完成。") : ""
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationName:"Cage", .applicationVersion:version, .credits:NSAttributedString(string:CageLanguage.text("本机隔离编码工作区") + "\n" + CageLanguage.text("基于 agent-vm、Lima、Chromium、noVNC 与 xterm.js") + status)])
     }
     @objc private func settings() { action("settings") }
+    @objc private func installTerminalCommand() {
+        guard let executable = Bundle.main.url(forResource: "cage", withExtension: nil) else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process(), output = Pipe()
+            process.executableURL = executable
+            process.arguments = ["install-cli"]
+            process.standardOutput = output
+            process.standardError = output
+            let message: String
+            do {
+                try process.run()
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            } catch { message = error.localizedDescription }
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = CageLanguage.text("安装终端命令…")
+                alert.informativeText = message
+                alert.beginSheetModal(for: self.window)
+            }
+        }
+    }
     @objc private func openProject() { action("openProject") }
     @objc private func newTab() { action("newTab") }
     @objc private func newTerminal() { action("newTerminal") }
@@ -222,26 +296,62 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     @objc private func closeWindow() { window.close() }
     @objc private func requestQuit() { NSApp.terminate(nil) }
     @objc private func checkApplicationUpdate() { _ = appUpdater?.handle("check") }
-    @objc private func retryConnection() { bootstrap() }
+    @objc private func retryConnection() {
+        if webViewReloadNeeded { installWebView() }
+        bootstrap()
+    }
+    @objc private func reloadWorkbench() {
+        pendingQuitCompletion?(false)
+        window.makeKeyAndOrderFront(nil)
+        CageDiagnostics.record("Reloading workbench WebView")
+        installWebView()
+        bootstrap(options: controllerNeedsUpdate ? ["--existing"] : [])
+    }
     @objc private func openExistingEnvironment() { bootstrap(options: ["--existing"]) }
+    private func installWebView() {
+        let content = window.contentView!
+        if let previous = webView {
+            previous.stopLoading()
+            previous.navigationDelegate = nil
+            previous.uiDelegate = nil
+            previous.configuration.userContentController.removeAllScriptMessageHandlers()
+            previous.removeFromSuperview()
+        }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "cage")
+        config.userContentController.addUserScript(WKUserScript(source: "window.cageNativeIMEAvailable = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let fresh = WKWebView(frame: .zero, configuration: config)
+        fresh.navigationDelegate = self
+        fresh.uiDelegate = self
+        fresh.translatesAutoresizingMaskIntoConstraints = false
+        fresh.allowsBackForwardNavigationGestures = false
+        fresh.setValue(false, forKey: "drawsBackground")
+        fresh.underPageBackgroundColor = .clear
+        fresh.isHidden = true
+        content.addSubview(fresh, positioned: .above, relativeTo: backdrop)
+        NSLayoutConstraint.activate([
+            fresh.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            fresh.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            fresh.topAnchor.constraint(equalTo: content.topAnchor),
+            fresh.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+        ])
+        webView = fresh
+        webViewReloadNeeded = false
+        nativeInput?.configure(web: fresh)
+    }
     @objc private func completePendingUpdate() {
         let alert = NSAlert()
-        alert.messageText = "保存文件后完成更新"
-        alert.informativeText = "这会停止现有环境和终端任务，再切换到新版后台。项目文件和登录状态会保留。请先保存编辑器中的修改。"
-        alert.addButton(withTitle: "已保存，停止并更新")
-        alert.addButton(withTitle: "继续当前工作")
+        alert.messageText = CageLanguage.text("保存文件后完成更新")
+        alert.informativeText = CageLanguage.text("这会停止现有环境和终端任务，再切换到新版后台。项目文件和登录状态会保留。请先保存编辑器中的修改。")
+        alert.addButton(withTitle: CageLanguage.text("已保存，停止并更新"))
+        alert.addButton(withTitle: CageLanguage.text("继续当前工作"))
         alert.beginSheetModal(for: window) { response in
             if response == .alertFirstButtonReturn { self.bootstrap(options: ["--complete-update"]) }
         }
     }
     private func action(_ name: String) { webView.evaluateJavaScript("window.cageNativeAction?.('\(name)')", completionHandler: nil) }
     private func requestEntry(options: [String] = [], _ completion: @escaping (Result<DesktopEntry, Error>) -> Void) {
-        if CageProfile.macGuestTrial {
-            let binding = CageProfile.configURL().deletingLastPathComponent().appendingPathComponent("macos-guest.json")
-            guard FileManager.default.fileExists(atPath: binding.path) else {
-                completion(.failure(CageUpdateError("这份试用版尚未绑定 macOS 客机，准备完成后请点重试。"))); return
-            }
-        }
         guard let executable = Bundle.main.url(forResource: "cage", withExtension: nil) else {
             completion(.failure(NSError(domain: "Cage", code: 1))); return
         }
@@ -268,24 +378,26 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         }
     }
     private func bootstrap(options: [String] = []) {
-        loading.stringValue = options.contains("--complete-update") ? "正在停止环境并切换到新版后台…" : "正在启动 Cage…"
-        loading.toolTip = nil
+        bootstrapGeneration += 1
+        let generation = bootstrapGeneration
+        loading.stringValue = options.contains("--complete-update") ? CageLanguage.text("正在停止环境并切换到新版后台…") : CageLanguage.text("正在启动 Cage 界面…")
         loading.isHidden = false; retry.isHidden = true; webView.isHidden = true
         completeUpdateButton.isHidden = true; existingEnvironmentButton.isHidden = true
         requestEntry(options: options) { result in
+            guard generation == self.bootstrapGeneration else { return }
             switch result {
             case .success(let entry):
                 self.controllerNeedsUpdate = entry.status != "ready"
                 self.completeUpdateMenu.isHidden = !self.controllerNeedsUpdate
-                let appTitle = CageProfile.macGuestTrial ? "Cage macOS" : "Cage"
-                self.window.title = self.controllerNeedsUpdate ? "\(appTitle)（更新待完成）" : appTitle
+                let appTitle = "Cage"
+                self.window.title = self.controllerNeedsUpdate ? CageLanguage.text("Cage（更新待完成）") : appTitle
                 if let url = entry.url { self.expectedPort = url.port!; self.webView.load(URLRequest(url: url)) }
                 else { self.showError(entry.message); self.completeUpdateButton.isHidden = false; self.existingEnvironmentButton.isHidden = false }
             case .failure(let error):
                 CageDiagnostics.record("Workbench startup failed: \(error)")
                 let message = error.localizedDescription
                 if message.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) { self.showError(message) }
-                else { self.showError("Cage 启动失败：本机后台未返回可识别的原因（错误码 \((error as NSError).code)）。请点击“重试连接”；仍失败时请保留此提示并反馈给维护者。") }
+                else { self.showError(CageLanguage.format("启动界面失败：本机后台未返回可识别的原因（错误代码 {0}）。请点击“重试连接”；仍失败时请保留此提示并反馈给维护者。", String((error as NSError).code))) }
             }
         }
     }
@@ -393,14 +505,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         fileSelections[id] = (urls.map(\.path), now.addingTimeInterval(600))
         return ["fileSelection": id, "count": urls.count]
     }
-    private func showError(_ text: String) {
-        CageDiagnostics.record(text)
-        loading.stringValue = text
-        loading.toolTip = text
-        loading.isHidden = false
-        retry.isHidden = false
-        webView.isHidden = true
-    }
+    private func showError(_ text: String) { CageDiagnostics.record(text); loading.stringValue = CageLanguage.text(text); loading.isHidden = false; retry.isHidden = false; webView.isHidden = true }
     private func applyAppearance(_ value: [String:Any]) {
         let mode = value["mode"] as? String ?? "system"
         NSApp.appearance = mode == "system" ? nil : NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
@@ -412,29 +517,53 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         window.backgroundColor = NSColor(srgbRed: Double((hex >> 16) & 255)/255, green: Double((hex >> 8) & 255)/255, blue: Double(hex & 255)/255, alpha: 1)
         loading.textColor = .labelColor
     }
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { loading.isHidden = true; retry.isHidden = true; completeUpdateButton.isHidden = true; existingEnvironmentButton.isHidden = true; webView.isHidden = false; window.makeFirstResponder(webView); publishWindowVisibility() }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    private func presentNavigationError(_ error: Error) {
         CageDiagnostics.record("Workbench navigation failed: \(error)")
         let failure = error as NSError
-        let reason: String
         switch failure.code {
-        case NSURLErrorTimedOut: reason = "等待本机后台响应超时"
-        case NSURLErrorCannotConnectToHost: reason = "本机后台没有接受连接，可能尚未启动或已经退出"
-        case NSURLErrorNetworkConnectionLost: reason = "连接本机服务时中断"
-        default: reason = "内置网页组件未能加载本机界面（错误码 \(failure.code)）"
+        case NSURLErrorTimedOut: showError(CageLanguage.text("打开界面失败：等待本机后台响应超时。请点击“重试连接”；仍失败时请保留此错误提示并反馈给维护者。后台任务不会因此自动结束。"))
+        case NSURLErrorCannotConnectToHost: showError(CageLanguage.text("打开界面失败：本机后台没有接受连接，可能尚未启动或已经退出。请点击“重试连接”；仍失败时请保留此错误提示并反馈给维护者。后台任务不会因此自动结束。"))
+        case NSURLErrorNetworkConnectionLost: showError(CageLanguage.text("打开界面失败：本机界面连接在加载完成前中断。请点击“重试连接”；仍失败时请保留此错误提示并反馈给维护者。后台任务不会因此自动结束。"))
+        default: showError(CageLanguage.format("打开界面失败：内置网页组件未能加载本机界面（错误代码 {0}）。请点击“重试连接”；仍失败时请保留此错误提示并反馈给维护者。后台任务不会因此自动结束。", String(failure.code)))
         }
-        showError("无法打开 Cage 界面：\(reason)。请点击“重试连接”；仍失败时请保留此错误提示并反馈给维护者。后台任务不会因此自动结束。")
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
+        loading.isHidden = true; retry.isHidden = true; completeUpdateButton.isHidden = true; existingEnvironmentButton.isHidden = true; webView.isHidden = false; window.makeFirstResponder(webView); publishWindowVisibility()
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+        presentNavigationError(error)
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+        presentNavigationError(error)
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        CageDiagnostics.record("WebKit content process terminated"); bootstrap()
+        guard webView === self.webView else { return }
+        CageDiagnostics.record("WebKit content process terminated")
+        let now = Date()
+        let rapidCrash = lastWebProcessTermination.map { now.timeIntervalSince($0) < 15 } ?? false
+        lastWebProcessTermination = now
+        if rapidCrash {
+            webViewReloadNeeded = true
+            showError(CageLanguage.text("工作台显示进程已退出。后台任务保留，可重试连接。"))
+            return
+        }
+        installWebView()
+        bootstrap(options: controllerNeedsUpdate ? ["--existing"] : [])
     }
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard let url = navigationAction.request.url, url.scheme == "http", url.host == "localhost", url.port == expectedPort else { decisionHandler(.cancel); return }
+        guard webView === self.webView, let url = navigationAction.request.url, url.scheme == "http", url.host == "localhost", url.port == expectedPort else { decisionHandler(.cancel); return }
         decisionHandler(.allow)
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
         let origin = message.frameInfo.securityOrigin
-        guard message.frameInfo.isMainFrame, origin.protocol == "http", origin.host == "localhost", origin.port == expectedPort, let body = message.body as? [String:Any], let action = body["action"] as? String else { replyHandler(nil,"请求来源无效"); return }
+        guard message.webView === self.webView, message.frameInfo.isMainFrame, origin.protocol == "http", origin.host == "localhost", origin.port == expectedPort, let body = message.body as? [String:Any], let action = body["action"] as? String else { replyHandler(nil,"请求来源无效"); return }
         switch action {
         case "remoteInput":
             replyHandler(nativeInput.handle(body), nil)
@@ -460,7 +589,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             }
         case "exportDiagnostics":
             guard !nativeFilePanelOpen else { replyHandler(nil,"请先完成当前文件窗口"); return }
-            let panel = NSSavePanel(); panel.title = "导出诊断包"; panel.nameFieldStringValue = "cage-diagnostics.zip"
+            let panel = NSSavePanel(); panel.title = CageLanguage.text("导出诊断包"); panel.nameFieldStringValue = "cage-diagnostics.zip"
             panel.allowedContentTypes = [.zip]; nativeFilePanelOpen = true
             panel.beginSheetModal(for: window) { response in
                 self.nativeFilePanelOpen = false
@@ -471,9 +600,26 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             guard !controllerNeedsUpdate else { replyHandler(nil,"后台版本尚未同步，更新未完成"); return }
             appUpdater?.markLaunchReady()
             replyHandler(true,nil)
+        case "appReference":
+            let path: String
+            switch body["kind"] as? String {
+            case "source": path = "commits/main"
+            case "releases": path = "releases"
+            default: replyHandler(nil,"未知的项目页面"); return
+            }
+            let opened = NSWorkspace.shared.open(URL(string: "https://github.com/Lee-xeo/Claude-Cage/" + path)!)
+            replyHandler(opened ? true : nil, opened ? nil : "无法打开项目页面，请检查默认浏览器")
         case "appUpdate":
-            guard let operation = body["operation"] as? String, ["status", "check", "install", "cancel"].contains(operation) else { replyHandler(nil,"更新操作无效"); return }
+            guard let operation = body["operation"] as? String, ["status", "check", "install", "complete", "cancel"].contains(operation) else { replyHandler(nil,"更新操作无效"); return }
             replyHandler(appUpdater.handle(operation),nil)
+        case "refreshLanguage":
+            CageLanguage.refresh()
+            makeMenus()
+            retry.title = CageLanguage.text("重试连接")
+            existingEnvironmentButton.title = CageLanguage.text("打开现有环境保存文件")
+            completeUpdateButton.title = CageLanguage.text("保存后停止环境并完成更新")
+            window.title = controllerNeedsUpdate ? CageLanguage.text("Cage（更新待完成）") : "Cage"
+            replyHandler(true, nil)
         case "appearance":
             guard let mode = body["mode"] as? String, ["system", "light", "dark"].contains(mode), let background = body["background"] as? String, background.range(of: "^#[0-9a-fA-F]{6}$", options: .regularExpression) != nil else { replyHandler(nil,"外观参数无效"); return }
             let value: [String:Any] = ["mode":mode,"background":background,"translucent":body["translucent"] as? Bool ?? false]
@@ -569,7 +715,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             let panel = NSOpenPanel()
             panel.canChooseDirectories = false; panel.canChooseFiles = true; panel.allowsMultipleSelection = false
             panel.allowedContentTypes = [UTType(filenameExtension: "ipsw") ?? .data]
-            panel.title = "选择 Apple 恢复镜像"; nativeFilePanelOpen = true
+            panel.title = CageLanguage.text("选择 Apple 恢复镜像"); nativeFilePanelOpen = true
             panel.beginSheetModal(for: window) { response in
                 self.nativeFilePanelOpen = false
                 replyHandler(response == .OK ? (panel.url?.path ?? "") : "", nil)
@@ -579,7 +725,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             let panel = NSOpenPanel()
             panel.canChooseDirectories = false; panel.canChooseFiles = true
             panel.allowsMultipleSelection = body["multiple"] as? Bool ?? false
-            panel.title = "选择本机文件"; panel.prompt = "选择"
+            panel.title = CageLanguage.text("选择本机文件"); panel.prompt = CageLanguage.text("选择")
             nativeFilePanelOpen = true
             panel.beginSheetModal(for: window) { response in
                 self.nativeFilePanelOpen = false
@@ -602,7 +748,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             guard !nativeFilePanelOpen, let id = body["id"] as? String, UUID(uuidString:id) != nil else { replyHandler(nil,"请先完成当前文件窗口"); return }
             let panel = NSSavePanel(); panel.canCreateDirectories = true
             panel.nameFieldStringValue = ((body["name"] as? String ?? "download") as NSString).lastPathComponent
-            panel.prompt = "保存"; panel.title = "保存下载文件到本机"
+            panel.prompt = CageLanguage.text("保存"); panel.title = CageLanguage.text("将下载另存为到本机")
             nativeFilePanelOpen = true
             panel.beginSheetModal(for: window) { response in
                 self.nativeFilePanelOpen = false
@@ -618,7 +764,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         case "importTheme":
             let panel = NSOpenPanel()
             panel.allowedContentTypes = [.json]; panel.allowsMultipleSelection = false
-            panel.canChooseDirectories = false; panel.canChooseFiles = true; panel.prompt = "导入主题"
+            panel.canChooseDirectories = false; panel.canChooseFiles = true; panel.prompt = CageLanguage.text("导入主题")
             nativeFilePanelOpen = true
             panel.beginSheetModal(for: window) { response in
                 self.nativeFilePanelOpen = false
@@ -636,7 +782,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                   key.range(of: "^[A-F0-9]{8}(-[A-F0-9]{8}){7}$", options: .regularExpression) != nil,
                   let data = (key + "\n").data(using: .utf8) else { replyHandler(nil, "恢复密钥格式无效"); return }
             let panel = NSSavePanel(); panel.allowedContentTypes = [.plainText]; panel.canCreateDirectories = true
-            panel.nameFieldStringValue = "账户恢复密钥.txt"; panel.prompt = "保存"; panel.title = "保存账户恢复密钥"
+            panel.nameFieldStringValue = "账户恢复密钥.txt"; panel.prompt = CageLanguage.text("保存"); panel.title = CageLanguage.text("保存账户恢复密钥")
             nativeFilePanelOpen = true
             panel.beginSheetModal(for: window) { response in
                 self.nativeFilePanelOpen = false
@@ -652,7 +798,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                   let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any], document["format"] as? String == "cage-theme", document["version"] as? Int == 1 else { replyHandler(nil, "主题文件格式无效"); return }
             let panel = NSSavePanel(); panel.allowedContentTypes = [.json]; panel.canCreateDirectories = true
             let filename = (body["filename"] as? String ?? "Cage.cage-theme.json") as NSString
-            panel.nameFieldStringValue = filename.lastPathComponent; panel.prompt = "导出主题"
+            panel.nameFieldStringValue = filename.lastPathComponent; panel.prompt = CageLanguage.text("导出主题")
             nativeFilePanelOpen = true
             panel.beginSheetModal(for: window) { response in
                 self.nativeFilePanelOpen = false
@@ -667,8 +813,8 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             let panel = NSOpenPanel()
             panel.canChooseDirectories = true; panel.canChooseFiles = false
             panel.canCreateDirectories = false; panel.allowsMultipleSelection = false
-            panel.prompt = mode == "write" ? "允许云端读写" : "允许云端读取"
-            panel.message = mode == "write" ? "云端 Cage 可以读取、修改和删除所选项目中的文件。" : "云端 Cage 可以读取所选项目中的文件。"
+            panel.prompt = CageLanguage.text(mode == "write" ? "允许云端读写" : "允许云端读取")
+            panel.message = CageLanguage.text(mode == "write" ? "云端 Cage 可以读取、修改和删除所选项目中的文件。" : "云端 Cage 可以读取所选项目中的文件。")
             nativeFilePanelOpen = true
             panel.beginSheetModal(for: window) { response in
                 self.nativeFilePanelOpen = false
@@ -678,8 +824,8 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         case "chooseFolder":
             let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true; panel.allowsMultipleSelection = false
             let storage = (body["purpose"] as? String) == "environmentStorage"
-            panel.prompt = storage ? "选择文件夹" : "共享此项目"
-            panel.message = storage ? "请选择用于保存镜像和虚拟磁盘的空文件夹。" : "选择项目文件夹。Cage 只会共享所选文件夹。"
+            panel.prompt = CageLanguage.text(storage ? "选择文件夹" : "共享此项目")
+            panel.message = CageLanguage.text(storage ? "请选择用于保存镜像和虚拟磁盘的空文件夹。" : "仅此文件夹会与 Cage 共享。请选择具体项目。")
             nativeFilePanelOpen = true
             panel.beginSheetModal(for:window) { response in self.nativeFilePanelOpen = false; replyHandler(response == .OK ? panel.url?.path : "",nil) }
         case "notificationStatus":
@@ -704,7 +850,14 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                 }
             }
         case "reconnect": replyHandler(true,nil); bootstrap()
-        case "quitNow": replyHandler(true,nil); allowQuit = true; NSApp.terminate(nil)
+        case "quitNow":
+            replyHandler(true, nil)
+            allowQuit = true
+            if let completePendingQuit = pendingQuitCompletion {
+                completePendingQuit(true)
+            } else {
+                NSApp.terminate(nil)
+            }
         default: replyHandler(nil,"未知操作")
         }
     }
@@ -714,13 +867,20 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         guard frame.isMainFrame, origin.protocol == "http", origin.host == "localhost", origin.port == expectedPort, !nativeFilePanelOpen else { completionHandler(nil); return }
         let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.title = "选择本机文件"; nativeFilePanelOpen = true
+        panel.title = CageLanguage.text("选择本机文件"); nativeFilePanelOpen = true
         panel.beginSheetModal(for: window) { response in
             self.nativeFilePanelOpen = false
             completionHandler(response == .OK ? panel.urls : nil)
         }
     }
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) { let alert = NSAlert(); alert.messageText = message; alert.addButton(withTitle:"确定"); alert.addButton(withTitle:"取消"); alert.beginSheetModal(for:window){completionHandler($0 == .alertFirstButtonReturn)} }
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) { let alert = NSAlert(); alert.messageText = message; alert.addButton(withTitle:CageLanguage.text("确定")); alert.addButton(withTitle:CageLanguage.text("取消")); alert.beginSheetModal(for:window){completionHandler($0 == .alertFirstButtonReturn)} }
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        if type == .microphone && frame.isMainFrame && origin.protocol == "http" && origin.host == "localhost" && expectedPort > 0 && origin.port == expectedPort {
+            decisionHandler(.grant)
+            return
+        }
+        decisionHandler(.deny)
+    }
     private var notificationsAvailable: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
     }
@@ -853,10 +1013,45 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) { appUpdater?.cancelForTermination() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if allowQuit || webView.isHidden || appUpdater?.awaitingInitialWorkbench == true {
+        if allowQuit || webView == nil || webView.isHidden || appUpdater?.awaitingInitialWorkbench == true {
             if appUpdater?.prepareForTermination({ NSApp.reply(toApplicationShouldTerminate: true) }) == true { return .terminateLater }
             return .terminateNow
         }
-        window.makeKeyAndOrderFront(nil); action("quit"); return .terminateCancel
+        if pendingQuitCompletion != nil { return .terminateCancel }
+        window.makeKeyAndOrderFront(nil)
+        var settled = false
+        var deadline: DispatchWorkItem?
+        let finish: (Bool) -> Void = { shouldTerminate in
+            guard !settled else { return }
+            settled = true
+            deadline?.cancel()
+            deadline = nil
+            self.pendingQuitCompletion = nil
+            if shouldTerminate {
+                if self.appUpdater?.prepareForTermination({ NSApp.reply(toApplicationShouldTerminate: true) }) == true { return }
+                NSApp.reply(toApplicationShouldTerminate: true)
+            } else {
+                NSApp.reply(toApplicationShouldTerminate: false)
+            }
+        }
+        pendingQuitCompletion = finish
+        let timer = DispatchWorkItem {
+            guard !settled else { return }
+            CageDiagnostics.record("Workbench did not respond to quit request within 1.5s; terminating desktop window")
+            finish(true)
+        }
+        deadline = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: timer)
+        webView.evaluateJavaScript("typeof window.cageNativeAction === 'function' ? (window.cageNativeAction('quit'), true) : false") { result, error in
+            if self.allowQuit {
+                finish(true)
+            } else if error == nil, (result as? Bool) == true {
+                finish(false)
+            } else {
+                CageDiagnostics.record("Workbench quit handoff failed (\(error?.localizedDescription ?? "handler unavailable")); terminating desktop window")
+                finish(true)
+            }
+        }
+        return .terminateLater
     }
 }

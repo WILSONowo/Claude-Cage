@@ -57,7 +57,10 @@ func newMacPlatformConfiguration(inst *limatype.Instance) (vz.PlatformConfigurat
 			return nil, err
 		}
 	} else {
-		ipsw, err := macOSIPSWPath(inst.Dir)
+		if err = ensureIPSW(inst.Dir); err != nil {
+			return nil, err
+		}
+		ipsw, err := restoreImagePath(inst.Dir)
 		if err != nil {
 			return nil, err
 		}

@@ -20,9 +20,9 @@ func TestPrepareRecoversCorruptManagedCache(t *testing.T) {
 		for _, bad := range []string{"wrong image", "short", "longer damaged image"} {
 			t.Run(fmt.Sprintf("selected=%t/bytes=%d", selectedPath, len(bad)), func(t *testing.T) {
 				cache := t.TempDir()
-				plan := Plan{Host: Identity{System: "windows-11", Version: "25H2", Build: "26200.9", Edition: "Professional", Language: "en-US", Arch: "amd64"},
-					Version: "25H2", Build: "26200.8", Format: "esd", Bytes: int64(len(content)),
-					URL: "http://dl.delivery.mp.microsoft.com/fixture.esd", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(content))}
+				plan := Plan{Host: Identity{System: "debian-13", Version: "13", Arch: "amd64"},
+					Version: "13", Format: "qcow2", Bytes: int64(len(content)),
+					URL: "https://cloud.debian.org/fixture.qcow2", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(content))}
 				cached := plan.CachedPath(cache)
 				if err := os.WriteFile(cached, []byte(bad), 0600); err != nil {
 					t.Fatal(err)
@@ -32,7 +32,7 @@ func TestPrepareRecoversCorruptManagedCache(t *testing.T) {
 					plan.Path, plan.Modified = cached, info.ModTime().UnixNano()
 				}
 				requests := 0
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					requests++
 					if r.Header.Get("Range") != "" {
 						t.Error("corrupt final cache was reused as a download prefix")
@@ -40,9 +40,11 @@ func TestPrepareRecoversCorruptManagedCache(t *testing.T) {
 					_, _ = w.Write(content)
 				}))
 				defer server.Close()
-				transport := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				transport := server.Client().Transport.(*http.Transport).Clone()
+				transport.TLSClientConfig.ServerName = "example.com"
+				transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 					return new(net.Dialer).DialContext(ctx, network, server.Listener.Addr().String())
-				}}
+				}
 				defer transport.CloseIdleConnections()
 				ready, err := Prepare(t.Context(), cache, plan, io.Discard, transport)
 				if err != nil || ready.Path != cached || ready.Digest != plan.Digest {
@@ -69,13 +71,13 @@ func TestPrepareRecoversCorruptManagedCache(t *testing.T) {
 }
 
 func TestPrepareNeverReplacesSelectedExternalImage(t *testing.T) {
-	cache, external := t.TempDir(), filepath.Join(t.TempDir(), "chosen.esd")
+	cache, external := t.TempDir(), filepath.Join(t.TempDir(), "chosen.qcow2")
 	if err := os.WriteFile(external, []byte("wrong image"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	plan := Plan{Host: Identity{System: "windows-11", Version: "25H2", Edition: "Professional", Language: "en-US", Arch: "amd64"},
-		Version: "25H2", Build: "26200.8", Format: "esd", Bytes: 11, Path: external,
-		URL: "http://dl.delivery.mp.microsoft.com/fixture.esd", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("valid image")))}
+	plan := Plan{Host: Identity{System: "debian-13", Version: "13", Arch: "amd64"},
+		Version: "13", Format: "qcow2", Bytes: 11, Path: external,
+		URL: "https://cloud.debian.org/fixture.qcow2", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("valid image")))}
 	if _, err := Prepare(t.Context(), cache, plan, io.Discard, nil); err == nil {
 		t.Fatal("accepted damaged external image")
 	}

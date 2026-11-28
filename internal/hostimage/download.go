@@ -105,12 +105,6 @@ func verify(ctx context.Context, path string, plan Plan, output io.Writer) (stri
 	if plan.Digest != "" && actual != plan.Digest {
 		return "", errImageDigest
 	}
-	if plan.Format == "ipsw" {
-		version, build, err := macImageIdentity(path)
-		if err != nil || version != plan.Version || build != plan.Build {
-			return "", errors.New("恢复镜像内容与已选择的 macOS 版本不一致")
-		}
-	}
 	return actual, nil
 }
 
@@ -119,6 +113,9 @@ func verify(ctx context.Context, path string, plan Plan, output io.Writer) (stri
 func Prepare(ctx context.Context, cache string, plan Plan, output io.Writer, transport http.RoundTripper) (Plan, error) {
 	if err := plan.Validate(); err != nil {
 		return Plan{}, err
+	}
+	if abandonedSystem(plan.Host.System) {
+		return Plan{}, errors.New("Cage 已不再支持安装此系统的客机，原有安装材料未被改动")
 	}
 	if output == nil {
 		output = io.Discard
@@ -229,7 +226,8 @@ func Prepare(ctx context.Context, cache string, plan Plan, output io.Writer, tra
 	if err = file.Close(); err != nil {
 		return Plan{}, err
 	}
-	if _, err = verify(ctx, filepath.Join(cache, partial), plan, output); err != nil {
+	digest, err := verify(ctx, filepath.Join(cache, partial), plan, output)
+	if err != nil {
 		// Preserve the failed download for diagnosis. A new attempt can resume
 		// into a new partial file, without reusing corrupt bytes.
 		if ctx.Err() == nil {
@@ -237,6 +235,7 @@ func Prepare(ctx context.Context, cache string, plan Plan, output io.Writer, tra
 		}
 		return Plan{}, err
 	}
+	plan.Digest = digest
 	if err = root.Rename(partial, final); err != nil {
 		return Plan{}, err
 	}
@@ -247,6 +246,8 @@ func Prepare(ctx context.Context, cache string, plan Plan, output io.Writer, tra
 	plan.Path, plan.Modified, plan.Bytes = filepath.Join(cache, final), info.ModTime().UnixNano(), info.Size()
 	return plan, Save(cache, plan)
 }
+
+const downloadUserAgent = "Wget/1.21.4 (linux-gnu)"
 
 func download(ctx context.Context, plan Plan, file *os.File, offset int64, output io.Writer, transport http.RoundTripper) error {
 	ctx, touch, stop := watchDownload(ctx)
@@ -263,7 +264,7 @@ func download(ctx context.Context, plan Plan, file *os.File, offset int64, outpu
 		return err
 	}
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Cage-SystemInstaller/1.0)")
+	request.Header.Set("User-Agent", downloadUserAgent)
 	if offset > 0 {
 		request.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}

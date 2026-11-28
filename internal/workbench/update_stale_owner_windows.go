@@ -1,12 +1,13 @@
 package workbench
 
 import (
+	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/guestos"
 )
 
 // A 0.1.36 controller can reject both handoff and stop when Windows denies
@@ -18,11 +19,14 @@ func (c *controllerClient) handoffStaleWindowsOwner() (bool, error) {
 		filepath.Dir(c.launch.ConfigPath) != filepath.Clean(c.profile) || containerenv.Configured(c.profile) {
 		return false, nil
 	}
-	if binding, err := guestos.LoadWindowsProfile(c.profile); err != nil || binding != nil {
-		return false, err
-	}
-	if binding, err := guestos.LoadMacOSProfile(c.profile); err != nil || binding != nil {
-		return false, err
+	// An old controller can still own a non-Debian guest. Its binding is
+	// sufficient to rule out the stale Debian-owner recovery path.
+	for _, binding := range []string{"windows-guest.json", "macos-guest.json"} {
+		if _, err := os.Lstat(filepath.Join(c.profile, binding)); err == nil {
+			return false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
 	}
 	if dirs, err := updateQEMUInstances(c.profile); err != nil || len(dirs) != 0 {
 		return false, err

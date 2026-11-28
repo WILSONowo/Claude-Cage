@@ -8,6 +8,8 @@ import "./style.css";
 import "./workbench-layout.css";
 import "./text-fields.css";
 import "./scrollbars.css";
+import { IconHints } from "./icon-hints.jsx";
+import { useTranslation } from "./interface-language.mjs";
 
 function WorkbenchEntry() {
   const [Workbench, setWorkbench] = useState(null);
@@ -21,7 +23,12 @@ function WorkbenchEntry() {
     return () => { current = false; };
   }, []);
   if (error) throw error;
-  return Workbench ? <Workbench /> : <div className="client-loading" role="status">正在打开 Cage…</div>;
+  return Workbench ? <Workbench /> : <WorkbenchLoading />;
+}
+
+function WorkbenchLoading() {
+  const tr = useTranslation();
+  return <div className="client-loading" role="status">{tr("正在打开 Cage…")}</div>;
 }
 
 installDiagnostics();
@@ -32,6 +39,7 @@ window.cageNativeAction = (command) => {
 };
 createRoot(document.getElementById("root")).render(
   <DiagnosticBoundary>
+    <IconHints />
     <ClientRoot>
       <WorkbenchEntry />
     </ClientRoot>

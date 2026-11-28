@@ -1,4 +1,5 @@
-// Package appupdate downloads Cage releases through the selected managed egress.
+// Package appupdate checks and downloads releases using host networking first,
+// with the selected managed egress as a fallback for connection failures.
 // Signature verification and application replacement belong to the native app.
 package appupdate
 
@@ -50,16 +51,46 @@ type candidate = catalog.Candidate
 // State is one line of the native launcher's private update process protocol.
 // ArchivePath is returned only to the native launcher, never as a download URL.
 type State struct {
-	Phase          string `json:"phase"`
-	CurrentVersion string `json:"currentVersion"`
-	LatestVersion  string `json:"latestVersion,omitempty"`
-	ReceivedBytes  int64  `json:"receivedBytes,omitempty"`
-	TotalBytes     int64  `json:"totalBytes,omitempty"`
-	Message        string `json:"message,omitempty"`
-	Retryable      bool   `json:"retryable,omitempty"`
-	RetryAt        string `json:"retryAt"`
-	ArchivePath    string `json:"archivePath,omitempty"`
-	SHA256         string `json:"sha256,omitempty"`
+	Phase          string     `json:"phase"`
+	CurrentVersion string     `json:"currentVersion"`
+	LatestVersion  string     `json:"latestVersion,omitempty"`
+	ReceivedBytes  int64      `json:"receivedBytes,omitempty"`
+	TotalBytes     int64      `json:"totalBytes,omitempty"`
+	Message        string     `json:"message,omitempty"`
+	Retryable      bool       `json:"retryable,omitempty"`
+	RetryAt        string     `json:"retryAt"`
+	ArchivePath    string     `json:"archivePath,omitempty"`
+	SHA256         string     `json:"sha256,omitempty"`
+	selected       *candidate // original catalog entry, never accepted from JSON or flags
+}
+
+// Check uses the same release channel and transport as the native updaters.
+// Checking a fresh installation does not require creating a profile.
+func Check(ctx context.Context, configPath string) (State, error) {
+	client := updateClient(configPath)
+	defer client.CloseIdleConnections()
+	state, selected, err := checkRelease(ctx, client)
+	state.selected = selected
+	return state, err
+}
+
+func checkRelease(ctx context.Context, client *http.Client) (State, *candidate, error) {
+	metadata, cancel := context.WithTimeout(ctx, metadataTimeout)
+	defer cancel()
+	state := State{CurrentVersion: version.Version}
+	release, err := findRelease(metadata, client, version.Version)
+	if err != nil {
+		state.fail(err)
+		return state, nil, err
+	}
+	if release == nil {
+		state.Phase, state.Message = "current", "已是当前更新通道的最新版本"
+	} else if release.ManualOnly {
+		state.Phase, state.LatestVersion, state.Message = "manual", release.Version, "发现新版，请从本项目发布页下载 Windows 安装包"
+	} else {
+		state.Phase, state.LatestVersion, state.Message = "available", release.Version, "发现新版本，可下载更新"
+	}
+	return state, release, nil
 }
 
 type proxyUnavailableError struct{ message string }
@@ -89,114 +120,110 @@ func Run(configPath string, args []string, output io.Writer) int {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	client, err := managedClient(ctx, configPath)
-	if err != nil {
-		return fail(err)
-	}
+	client := updateClient(configPath)
 	defer client.CloseIdleConnections()
 	state.Phase, state.Message = "checking", "正在检查更新"
 	emit()
-	metadata, finished := context.WithTimeout(ctx, metadataTimeout)
-	defer finished()
-	c, err := findRelease(metadata, client, version.Version)
+	var c *candidate
+	var err error
+	state, c, err = checkRelease(ctx, client)
 	if err != nil {
 		return fail(err)
 	}
-	if c == nil {
-		state.Phase, state.Message = "current", "已是当前更新通道的最新版本"
-		emit()
-		return 0
-	}
-	state.LatestVersion = c.Version
-	if args[0] == "check" {
-		state.Phase, state.Message = "available", "发现新版本，可下载更新"
+	if c == nil || c.ManualOnly || args[0] == "check" {
 		emit()
 		return 0
 	}
 	if runtime.GOOS == "linux" {
 		return fail(errors.New("Linux 版本使用系统安装包更新，请从发布页面下载新版 .deb"))
 	}
-	digest, err := releaseDigest(metadata, client, *c)
-	if err != nil {
-		return fail(err)
-	}
-	directory := filepath.Join(filepath.Dir(configPath), "updates")
-	if err = host.EnsurePrivateDir(directory); err != nil {
-		return fail(errors.New("无法创建私有更新目录"))
-	}
-	if st, e := os.Lstat(directory); e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-		return fail(errors.New("更新目录必须是私有普通目录"))
-	}
-
-	job, err := os.MkdirTemp(directory, "download-")
-	if err != nil {
-		return fail(errors.New("无法创建更新下载任务"))
-	}
-	keep := false
-	defer func() {
-		if !keep {
-			_ = os.RemoveAll(job)
-		}
-	}()
-	if err = host.EnsurePrivateDir(job); err != nil {
-		return fail(err)
-	}
 	localName := "Cage.dmg"
 	if runtime.GOOS == "windows" {
 		localName = "Cage-setup.exe"
 	}
-	archive := filepath.Join(job, localName)
-	state.Phase, state.Message, state.TotalBytes = "downloading", "正在下载更新", c.Archive.Size
-	emit()
-	cache := filepath.Join(directory, "resume")
-	if err = host.EnsurePrivateDir(cache); err != nil {
-		return fail(err)
-	}
-	err = cachelock.WithDirectory(ctx, cache, func() error {
-		// Only the partial file is shared. Each installer owns its verified archive.
-		return download(ctx, client, c.Archive, digest, cache, archive, func(n int64) {
-			state.ReceivedBytes, state.Message = n, "正在下载更新"
-			emit()
-		}, func() {
-			state.Message = "连接中断，正在续传"
-			emit()
-		})
-	})
+	state, err = fetchArchive(ctx, client, configPath, *c, localName, state, func(next State) { _ = enc.Encode(next) })
 	if err != nil {
 		return fail(err)
 	}
-	keep = true
-	state.Phase, state.Message, state.ArchivePath, state.SHA256 = "downloaded", "下载摘要已校验，正在验证应用", archive, digest
 	emit()
 	return 0
+}
+
+func fetchArchive(ctx context.Context, client *http.Client, configPath string, c candidate, localName string, state State, report func(State)) (State, error) {
+	metadata, cancel := context.WithTimeout(ctx, metadataTimeout)
+	digest, err := releaseDigest(metadata, client, c)
+	cancel()
+	if err != nil {
+		return state, err
+	}
+	directory := filepath.Join(filepath.Dir(configPath), "updates")
+	if err = host.EnsurePrivateDir(directory); err != nil {
+		return state, errors.New("无法创建私有更新目录")
+	}
+	if st, e := os.Lstat(directory); e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return state, errors.New("更新目录必须是私有普通目录")
+	}
+
+	// The Linux package manager serializes this path. Each native installer
+	// instead owns its verified file until its separate helper finishes.
+	job := filepath.Join(directory, "download-resume")
+	keep := false
+	if runtime.GOOS != "linux" {
+		job, err = os.MkdirTemp(directory, "download-")
+		if err != nil {
+			return state, errors.New("无法创建更新下载任务")
+		}
+		defer func() {
+			if !keep {
+				_ = os.RemoveAll(job)
+			}
+		}()
+	}
+	if err = host.EnsurePrivateDir(job); err != nil {
+		return state, err
+	}
+	cache := filepath.Join(directory, "resume")
+	if err = host.EnsurePrivateDir(cache); err != nil {
+		return state, err
+	}
+	archive := filepath.Join(job, localName)
+	state.Phase, state.Message, state.TotalBytes = "downloading", "正在下载更新", c.Archive.Size
+	report(state)
+	err = cachelock.WithDirectory(ctx, cache, func() error {
+		return download(ctx, client, c.Archive, digest, cache, archive, func(n int64) {
+			state.ReceivedBytes, state.Message = n, "正在下载更新"
+			report(state)
+		}, func() {
+			state.Message = "连接中断，正在从已下载的位置继续"
+			report(state)
+		})
+	})
+	if err != nil {
+		return state, err
+	}
+	keep = true
+	state.Phase, state.Message, state.ArchivePath, state.SHA256 = "downloaded", "下载摘要已校验，正在验证应用", archive, digest
+	return state, nil
 }
 
 func managedClient(ctx context.Context, configPath string) (*http.Client, error) {
 	cfg, err := cage.Load(configPath)
 	if err != nil {
-		return nil, errors.New("请先配置并启动 Cage 的所选代理，再检查更新")
+		return nil, errors.New("Cage 所选代理尚未配置")
 	}
 	profile := filepath.Dir(configPath)
 	p, err := managedproxy.Applied(profile, cfg.ProxyURL, cfg.ProxyRevision)
 	if err != nil {
-		return nil, &proxyUnavailableError{"所选代理尚未应用，更新检查将在代理就绪后重试"}
+		return nil, &proxyUnavailableError{"Cage 所选代理尚未应用"}
 	}
 	if !managedproxy.Running(ctx, profile, p) {
-		return nil, &proxyUnavailableError{"所选代理未运行，更新检查将在代理就绪后重试；更新不会改用主机直连"}
+		return nil, &proxyUnavailableError{"Cage 所选代理未运行"}
 	}
 	egress, err := cage.NewEgress(cfg)
 	if err != nil {
 		return nil, errors.New("更新代理配置无效")
 	}
-	return &http.Client{
-		Transport: &http.Transport{Proxy: nil, DialContext: egress.DialContext, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: 10 * time.Second},
-		CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			if len(via) >= 5 || !allowedURL(r.URL, true) {
-				return errors.New("更新下载重定向被拒绝")
-			}
-			return nil
-		},
-	}, nil
+	return updateHTTPClient(&http.Transport{Proxy: nil, DialContext: egress.DialContext, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: 10 * time.Second}), nil
 }
 
 func allowedURL(u *url.URL, redirect bool) bool {
@@ -205,7 +232,18 @@ func allowedURL(u *url.URL, redirect bool) bool {
 	}
 	switch u.Hostname() {
 	case "api.github.com":
-		return u.Path == "/repos/"+repository+"/releases"
+		path := strings.TrimPrefix(u.Path, "/repos/"+repository+"/")
+		if path == u.Path {
+			return false
+		}
+		if path == "releases" || path == "commits/main" {
+			return true
+		}
+		if comparison, ok := strings.CutPrefix(path, "compare/"); ok {
+			base, head, found := strings.Cut(comparison, "...")
+			return found && validCommit(base) && validCommit(head)
+		}
+		return false
 	case "github.com":
 		return strings.HasPrefix(u.Path, "/"+repository+"/releases/download/") && !strings.Contains(u.Path, "/../")
 	case "release-assets.githubusercontent.com", "objects.githubusercontent.com":
@@ -234,7 +272,6 @@ func requestFrom(ctx context.Context, client *http.Client, raw string, offset in
 	if err != nil {
 		return nil, errors.New("更新请求无效")
 	}
-	req.Header.Set("User-Agent", "Cage-Updater/"+version.Version)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	if u.Hostname() == "api.github.com" {
 		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -247,12 +284,19 @@ func requestFrom(ctx context.Context, client *http.Client, raw string, offset in
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, errors.New("更新下载已取消")
 		}
-		return nil, &transientError{usererror.Wrap("连接应用更新源", errors.Join(ctx.Err(), err), "请在网络与代理设置中确认所选节点可以连接 GitHub，再检查更新。")}
+		var unavailable *networkUnavailableError
+		if errors.As(err, &unavailable) {
+			return nil, &transientError{unavailable}
+		}
+		return nil, &transientError{usererror.Wrap("连接应用更新源", errors.Join(ctx.Err(), err), "请检查主机网络与系统代理；主机连接失败时还会尝试 Cage 所选代理。恢复网络后可重新检测更新。")}
 	}
 	if resp.StatusCode != http.StatusOK && !(offset > 0 && resp.StatusCode == http.StatusPartialContent) {
 		resp.Body.Close()
 		switch resp.StatusCode {
 		case 404:
+			if strings.Contains(u.Path, "/compare/") {
+				return nil, errors.New("当前构建提交未被源码仓库收录，无法核对提交关系")
+			}
 			return nil, errors.New("更新源找不到请求的版本或安装包（HTTP 404）。请稍后检查更新；需要手动安装时，请核对 Cage 发布页面中的对应平台文件。")
 		case 403, 429:
 			return nil, updateSourceError(resp, time.Now())
@@ -333,7 +377,11 @@ func download(ctx context.Context, client *http.Client, a asset, digest, cacheDi
 			}
 		}
 	}
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+	if verifiedArchive(path, a.Size, digest) {
+		progress(a.Size)
+		return ctx.Err()
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return errors.New("上一次下载的安装包仍在使用，请稍后重试")
 	}
 	hash := sha256.New()
@@ -463,6 +511,27 @@ func download(ctx context.Context, client *http.Client, a asset, digest, cacheDi
 	}
 	progress(offset)
 	return nil
+}
+
+// A CLI invocation can end after verification but before installation (for
+// example, while a task is running). Rehash the cached archive on retry.
+func verifiedArchive(path string, size int64, digest string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != size || host.CheckPrivateFile(path) != nil {
+		return false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return false
+	}
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(file, size+1))
+	return err == nil && n == size && hex.EncodeToString(hash.Sum(nil)) == digest
 }
 
 type progressWriter struct {

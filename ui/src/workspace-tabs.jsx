@@ -1,5 +1,3 @@
-import { useSelectPopup } from "./select-popup";
-import { SearchField } from "./search-field";
 import { shortcut } from "./platform.mjs";
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -7,6 +5,7 @@ import {
   FileCode2,
   Archive,
   LoaderCircle,
+  Monitor,
   ChevronDown,
   Globe2,
   Settings,
@@ -14,12 +13,16 @@ import {
   Pin,
   PinOff,
   TerminalSquare,
+  UsersRound,
   X,
 } from "lucide-react";
-import { tabName } from "./workspace-state.mjs";
+import { dropAfter, tabName } from "./workspace-state.mjs";
+import { AgentIcon } from "./agent-icon";
+import { useTranslation } from "./interface-language.mjs";
 
-export function TabIcon({ kind, favicon, size = 16 }) {
+export function TabIcon({ kind, favicon, agent, accountNumber, size = 16 }) {
   const [failed, setFailed] = useState("");
+  if (kind === "terminal" && agent) return <AgentIcon accountNumber={accountNumber} size={Math.max(20, size)} />;
   if (kind === "terminal") return <TerminalSquare size={Math.max(20, size)} />;
   if (kind === "editor") return <FileCode2 size={size} />;
   if (kind === "browser-settings") return <Settings size={size} />;
@@ -32,13 +35,14 @@ export function TabIcon({ kind, favicon, size = 16 }) {
 
 function TerminalAction({ label, icon: Icon, disabled, onClick }) {
   return (
-    <button className="icon-button" aria-label={label} title={label} disabled={disabled} onClick={onClick}>
+    <button className="icon-button" aria-label={label} disabled={disabled} onClick={onClick}>
       <Icon size={14} />
     </button>
   );
 }
 
-const preferredTabWidth = 240;
+// Active content carries the strongest emphasis; titles and actions use the
+// existing paper/selected/muted tokens, 14px type and 8px spacing in both layouts.
 export function WorkspaceTabs({
   tabs,
   saved,
@@ -53,10 +57,13 @@ export function WorkspaceTabs({
   onRename,
   onPin,
   onReorder,
+  onSidebarReorder,
   splitDrag,
   openingSession,
   sessionOpenError,
+  onSessionAccount,
 }) {
+  const tr = useTranslation();
   const [menu, setMenu] = useState(null);
   const [drag, setDrag] = useState(null);
   const [allOpen, setAllOpen] = useState(false);
@@ -66,8 +73,6 @@ export function WorkspaceTabs({
   const suppressClick = useRef(false);
   const trigger = useRef();
   const list = useRef();
-  const menuList = useRef(null);
-  const menuPosition = useSelectPopup(Boolean(menu), trigger, menuList, 3, true);
   useEffect(() => {
     if (!horizontal || !list.current) return;
     const observer = new ResizeObserver(([entry]) =>
@@ -78,27 +83,34 @@ export function WorkspaceTabs({
   }, [horizontal]);
   const gap = tabs.length > 20 ? 1 : 4;
   const available = Math.max(0, width - gap * Math.max(0, tabs.length - 1));
-  const regularWidth = Math.min(preferredTabWidth, available / Math.max(1, tabs.length));
+  const regularWidth = Math.min(220, available / Math.max(1, tabs.length));
   const activeWidth =
     tabs.length > 1 && tabs.some((tab) => tab.id === active)
-      ? Math.min(preferredTabWidth, Math.max(regularWidth, Math.min(160, available * 0.4)))
+      ? Math.min(220, Math.max(regularWidth, Math.min(160, available * 0.4)))
       : regularWidth;
   const otherWidth = Math.max(
     0,
     (available - activeWidth) / Math.max(1, tabs.length - 1),
   );
   const tabWidth = (id) =>
-    id === active ? activeWidth : Math.min(preferredTabWidth, otherWidth);
+    id === active ? activeWidth : Math.min(220, otherWidth);
   const matchingTabs = tabs.filter((tab) =>
-    `${tabName(tab, saved)} ${tab.url || ""}`
+    `${tabName(tab, saved, undefined, tr)} ${tab.url || ""}`
       .toLowerCase()
       .includes(query.toLowerCase()),
   );
   const firstFocusable = tabs.findIndex(tab => tab.historySession
     ? !busy && openingSession !== tab.cli_session_id && !tab.sessionRunningElsewhere
     : ready || tab.kind === "terminal");
+  const sidebarDrop = (clientX, clientY, from) => {
+    const row = document.elementFromPoint(clientX, clientY)?.closest("[data-tab-id]");
+    const to = row?.dataset.tabId;
+    if (!to || to === from || row.parentElement !== list.current) return null;
+    return { to, after: dropAfter(row, clientY) };
+  };
   const finishDrag = (commit, event) => {
     const current = pointer.current;
+    if (event && current?.pointerId !== event.pointerId) return;
     pointer.current = null;
     setDrag(null);
     splitDrag.clear();
@@ -107,12 +119,17 @@ export function WorkspaceTabs({
     if (!commit) return;
     const { clientX, clientY } = event;
     if (!tabs.find(tab => tab.id === current.id)?.historySession && splitDrag.drop(current.id, clientX, clientY)) return;
+    if (onSidebarReorder) {
+      const drop = sidebarDrop(clientX, clientY, current.id);
+      if (drop) onSidebarReorder(current.id, drop.to, drop.after);
+      return;
+    }
     const over = document.elementFromPoint(clientX, clientY);
     if (!list.current?.contains(over)) return;
-    if (horizontal) onReorder?.(current.id, null, current.order);
+    if (horizontal) onReorder(current.id, null, current.order);
     else {
       const target = over?.closest("[data-tab-id]")?.dataset.tabId;
-      if (target && target !== current.id) onReorder?.(current.id, target);
+      if (target && target !== current.id) onReorder(current.id, target);
     }
   };
   useEffect(() => {
@@ -130,7 +147,7 @@ export function WorkspaceTabs({
   const startDrag = (event, tab) => {
     suppressClick.current = false;
     if (busy || (!ready && tab.kind !== "terminal") || event.button !== 0 ||
-        !event.isPrimary || event.target.closest(".tab-close, .terminal-row-actions")) return;
+        !event.isPrimary || event.target.closest(".tab-close, .terminal-row-actions, .session-owner")) return;
     const items = [...list.current.querySelectorAll(":scope > [data-tab-id]")].map((node) => ({
       id: node.dataset.tabId,
       left: node.offsetLeft,
@@ -139,21 +156,22 @@ export function WorkspaceTabs({
     const group = horizontal || vertical ? items.filter(item =>
       Boolean(saved[item.id]?.pinned) === Boolean(saved[tab.id]?.pinned)) : items;
     pointer.current = {
-      id: tab.id, startX: event.clientX, startY: event.clientY,
+      id: tab.id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
       items, group, order: items.map(item => item.id), moved: false,
     };
     (event.target.closest("button") || event.currentTarget).setPointerCapture(event.pointerId);
   };
   const moveDrag = (event) => {
     const current = pointer.current;
-    if (!current) return;
-    if (!event.buttons) return finishDrag(false);
+    // Captured WebKit drags may report buttons=0 before pointerup.
+    if (current?.pointerId !== event.pointerId) return;
     let dx = event.clientX - current.startX;
     if (!current.moved && Math.hypot(dx, event.clientY - current.startY) < 5) return;
     current.moved = true;
     const dropSide = tabs.find(tab => tab.id === current.id)?.historySession ? null : splitDrag.hover(current.id, event.clientX, event.clientY);
     if (!horizontal || dropSide) {
-      setDrag({ id: current.id, offsets: {}, widths: {} });
+      const drop = onSidebarReorder && !dropSide ? sidebarDrop(event.clientX, event.clientY, current.id) : null;
+      setDrag({ id: current.id, drop, offsets: {}, widths: {} });
       return;
     }
     const item = current.items.find(item => item.id === current.id);
@@ -202,7 +220,12 @@ export function WorkspaceTabs({
       return;
     }
     trigger.current = event.currentTarget;
-    setMenu({ tab });
+    const rect = event.currentTarget.getBoundingClientRect();
+    setMenu({
+      tab,
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - 224)),
+      top: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 152)),
+    });
   };
   useEffect(() => {
     if (horizontal) return;
@@ -231,61 +254,38 @@ export function WorkspaceTabs({
       document.removeEventListener("click", outside, true);
     };
   }, [menu, allOpen]);
-  useEffect(() => {
-    if (menu && !menuPosition.visibility) menuList.current?.querySelector("button")?.focus();
-  }, [menu, menuPosition.visibility]);
-  const closeMenu = () => {
-    trigger.current?.focus({ preventScroll: true });
-    setMenu(null);
-  };
-  const focusRow = (button) => {
-    const row = button.closest("[data-tab-id]");
-    const stable = row?.querySelector('button:is([role="tab"], .sidebar-session):not(:disabled)')
-      || row?.closest(".sidebar-project")?.querySelector(".project-disclosure");
-    stable?.focus({ preventScroll: true });
-  };
   const actions = menu && (
     <div className="menu workspace-tab-menu"
-      ref={menuList} style={menuPosition}
-      onKeyDown={event => {
-        if (event.key === "Tab") { closeMenu(); return; }
-        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-        event.preventDefault();
-        const items = [...menuList.current.querySelectorAll("button:not(:disabled)")];
-        const index = items.indexOf(document.activeElement);
-        const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
-          : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-        items[next]?.focus();
-      }}
-      role="menu" aria-label="标签操作">
+      style={{ top: menu.top, left: menu.left }}
+      role="menu" aria-label={tr("标签操作")}>
               <button
                 role="menuitem"
                 onClick={() => {
-                  closeMenu();
+                  setMenu(null);
                   onRename(menu.tab);
                 }}
               >
-                重命名标签
+                {tr("重命名标签")}
               </button>
               <button
                 role="menuitem"
                 onClick={() => {
-                  closeMenu();
+                  setMenu(null);
                   onPin(menu.tab.id);
                 }}
               >
                 <Pin size={14} />
-                {saved[menu.tab.id]?.pinned ? "取消置顶" : "置顶标签"}
+                {saved[menu.tab.id]?.pinned ? tr("取消置顶") : tr("置顶标签")}
               </button>
               <button
                 role="menuitem"
                 onClick={() => {
-                  closeMenu();
+                  setMenu(null);
                   onClose(menu.tab);
                 }}
               >
                 <X size={15} />
-                关闭标签<kbd>{shortcut("⌘W")}</kbd>
+                {tr("关闭标签")}<kbd>{shortcut("⌘W")}</kbd>
               </button>
     </div>
   );
@@ -305,25 +305,28 @@ export function WorkspaceTabs({
           horizontal
             ? {
                 gap,
-                width: tabs.length * preferredTabWidth + gap * Math.max(0, tabs.length - 1),
+                width: tabs.length * 220 + gap * Math.max(0, tabs.length - 1),
                 flex: "0 1 auto",
               }
             : undefined
         }
       >
         {tabs.map((tab, index) => {
-          const title = tabName(tab, saved);
+          const title = tabName(tab, saved, undefined, tr);
           const opening = Boolean(openingSession) && openingSession === tab.cli_session_id;
           const runningElsewhere = tab.sessionRunningElsewhere;
-          const runningNotice = "其他窗口运行中，退出原会话后可在 Cage 接续";
-          const openError = tab.historySession && sessionOpenError?.id === tab.cli_session_id && !tab.closed ? sessionOpenError.message : "";
+          const runningNotice = tr(tab.sessionClaudeDesktop
+            ? "Claude Desktop 占用中，请先在 Claude Desktop 中退出此会话再接续"
+            : "其他窗口占用中，退出原会话后可接续");
+          const OwnerIcon = tab.sessionClaudeDesktop ? Monitor : TerminalSquare;
+          const openError = tab.historySession && sessionOpenError?.id === tab.cli_session_id ? sessionOpenError.message : "";
           const errorID = `session-open-error-${tab.cli_session_id}`;
           return (
             <React.Fragment key={tab.id}>
             <div
               data-tab-id={tab.id}
-              title={runningElsewhere ? runningNotice : undefined}
-              className={`${horizontal || vertical ? "browser-tab" : "sidebar-tab"} ${tab.id === active ? "active" : ""} ${tab.closed ? "ended" : ""} ${drag?.id === tab.id ? "dragging" : ""} ${horizontal && tabWidth(tab.id) < 96 ? "compact" : ""} ${horizontal && tabWidth(tab.id) < 40 ? "tiny" : ""} ${horizontal && tabWidth(tab.id) < 24 ? "sliver" : ""}`}
+              data-drop-position={drag?.drop?.to === tab.id ? drag.drop.after ? "after" : "before" : undefined}
+              className={`${horizontal || vertical ? "browser-tab" : "sidebar-tab"} ${runningElsewhere ? "session-occupied" : ""} ${tab.id === active ? "active" : ""} ${tab.closed ? "ended" : ""} ${drag?.id === tab.id ? "dragging" : ""} ${horizontal && tabWidth(tab.id) < 96 ? "compact" : ""} ${horizontal && tabWidth(tab.id) < 40 ? "tiny" : ""} ${horizontal && tabWidth(tab.id) < 24 ? "sliver" : ""}`}
               style={
                 horizontal
                   ? {
@@ -337,12 +340,10 @@ export function WorkspaceTabs({
               onPointerDown={(event) => startDrag(event, tab)}
               onPointerMove={moveDrag}
               onPointerUp={(event) => finishDrag(true, event)}
-              onPointerCancel={() => finishDrag(false)}
-              onLostPointerCapture={() => {
-                if (pointer.current) finishDrag(false);
-              }}
+              onPointerCancel={event => finishDrag(false, event)}
+              onLostPointerCapture={event => finishDrag(false, event)}
               onClickCapture={(event) => {
-                if (suppressClick.current) {
+                if (event.detail && suppressClick.current) {
                   event.preventDefault();
                   event.stopPropagation();
                   suppressClick.current = false;
@@ -354,9 +355,10 @@ export function WorkspaceTabs({
                 className={tab.historySession ? "sidebar-session" : undefined}
                 aria-busy={opening || undefined}
                 aria-describedby={openError ? errorID : undefined}
-                aria-description={runningElsewhere ? runningNotice : undefined}
+                aria-description={tab.sessionPaused ? tr("已暂停") : runningElsewhere ? runningNotice : undefined}
                 aria-label={tab.claudeLabel ? `${title} · ${tab.claudeLabel}` : title}
                 aria-selected={tab.historySession ? undefined : tab.id === active}
+                aria-keyshortcuts={onSidebarReorder && tabs.length > 1 ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
                 tabIndex={
                   tab.id === active ||
                   (!tabs.some((t) => t.id === active) && index === firstFocusable)
@@ -364,14 +366,19 @@ export function WorkspaceTabs({
                     : -1
                 }
                 disabled={tab.historySession ? busy || opening || runningElsewhere : !ready && tab.kind !== "terminal"}
-                title={runningElsewhere ? `${title}\n${runningNotice}` : tab.url ? `${title}\n${tab.url}` : [title, tab.claudeAccountNumber && `账号 ${tab.claudeAccountNumber}`, tab.claudeLabel].filter(Boolean).join(" · ")}
+                title={runningElsewhere ? `${title}\n${runningNotice}` : tab.url ? `${title}\n${tab.url}` : [title, tab.claudeAccountNumber && tr("账号 {0}", tab.claudeAccountNumber), tab.claudeLabel].filter(Boolean).join(" · ")}
                 onClick={() => onSelect(tab.id)}
                 onContextMenu={(event) => showMenu(tab, event)}
                 onKeyDown={(event) => {
-                  if (!horizontal && !vertical && event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+                  if (onSidebarReorder && event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
                     event.preventDefault();
-                    const target = tabs[index + (event.key === "ArrowUp" ? -1 : 1)];
-                    if (target) onReorder?.(tab.id, target.id);
+                    const after = event.key === "ArrowDown";
+                    const target = tabs[index + (after ? 1 : -1)];
+                    if (target) {
+                      onSidebarReorder(tab.id, target.id, after);
+                      const button = event.currentTarget;
+                      requestAnimationFrame(() => button.focus());
+                    }
                     return;
                   }
                   if (event.key === "F10" && event.shiftKey) {
@@ -398,32 +405,38 @@ export function WorkspaceTabs({
                   if (target && !tabs[target.at].historySession) onSelect(tabs[target.at].id, false);
                 }}
               >
-                <TabIcon kind={tab.kind} favicon={tab.favicon} size={15} />
+                <TabIcon kind={tab.kind} favicon={tab.favicon} size={15}
+                  agent={tab.terminalKind === "claude" || tab.terminalKind === "claude-login" || Boolean(tab.cli_session_id) || Boolean(tab.claude_account_id)}
+                  accountNumber={tab.claudeAccountNumber} />
                 <span>{title}</span>
                 {tab.claudeLabel && <small className="claude-tab-profile">{tab.claudeLabel}</small>}
                 {saved[tab.id]?.pinned && <Pin size={11} className="tab-pin" />}
-                {!horizontal && !vertical && (runningElsewhere || tab.sessionActive || opening) &&
-                  <LoaderCircle size={13} className="spin session-activity" role="img" aria-label={runningElsewhere ? "其他窗口运行中" : opening ? "正在打开会话" : "会话正在运行"} />}
+                {tab.sessionPaused && <small className="session-paused-label">{tr("已暂停")}</small>}
+                {!tab.sessionPaused && !horizontal && !vertical && (opening || tab.sessionActive && !runningElsewhere) &&
+                  <LoaderCircle size={13} className="spin session-activity" role="img" aria-label={opening ? tr("正在打开会话") : tr("会话正在运行")} />}
               </button>
+              {!horizontal && !vertical && runningElsewhere &&
+                <span className="session-owner" role="img" aria-label={runningNotice} tabIndex={0}>
+                  <OwnerIcon size={15} aria-hidden="true" />
+                </span>}
               {horizontal || vertical ? (
                 <button
                   className="tab-close icon-button"
-                  aria-label={`关闭 ${title}`}
+                  aria-label={tr("关闭 {0}", (title))}
                   disabled={busy}
-                  onClick={event => { focusRow(event.currentTarget); onClose(tab); }}
+                  onClick={() => onClose(tab)}
                 >
                   <X size={14} />
                 </button>
               ) : (
-                <div className="terminal-row-actions" role="group" aria-label={`${title} 的操作`}>
-                  <TerminalAction label={saved[tab.id]?.pinned ? "取消置顶" : "置顶"}
+                <div className="terminal-row-actions" role="group" aria-label={tr("{0} 的操作", (title))}>
+                  {tab.historySession && !runningElsewhere && onSessionAccount && tab.historySession.account_id && (
+                    <TerminalAction label={tr("用其他账号继续")} icon={UsersRound} disabled={busy || opening} onClick={() => onSessionAccount(tab.historySession)} />
+                  )}
+                  <TerminalAction label={saved[tab.id]?.pinned ? tr("取消置顶") : tr("置顶")}
                     icon={saved[tab.id]?.pinned ? PinOff : Pin} disabled={busy} onClick={() => onPin(tab.id)} />
-                  <TerminalAction label="重命名" icon={Pencil} disabled={busy} onClick={event => { focusRow(event.currentTarget); onRename(tab); }} />
-                  <TerminalAction label={tab.cli_session_id && !tab.closed ? "归档" : "关闭终端"} icon={tab.cli_session_id && !tab.closed ? Archive : X} disabled={busy}
-                    onClick={event => {
-                      if (!tab.cli_session_id || tab.closed) focusRow(event.currentTarget);
-                      onClose(tab, event.currentTarget);
-                    }} />
+                  <TerminalAction label={tr("重命名")} icon={Pencil} disabled={busy} onClick={() => onRename(tab)} />
+                  <TerminalAction label={tab.cli_session_id && !tab.closed ? tr("归档") : tr("关闭终端")} icon={tab.cli_session_id && !tab.closed ? Archive : X} disabled={busy} onClick={event => onClose(tab, event.currentTarget)} />
                 </div>
               )}
             </div>
@@ -436,8 +449,8 @@ export function WorkspaceTabs({
         <div className="browser-all-tabs">
           <button
             className="icon-button"
-            aria-label="搜索标签页"
-            title="搜索标签页"
+            aria-label={tr("搜索标签页")}
+            title={tr("搜索标签页")}
             aria-expanded={allOpen}
             onClick={(event) => {
               trigger.current = event.currentTarget;
@@ -453,12 +466,18 @@ export function WorkspaceTabs({
               <div
                 className="menu all-tabs-menu"
                 role="dialog"
-                aria-label="搜索标签页"
+                aria-label={tr("搜索标签页")}
               >
-                <SearchField autoFocus label="搜索已打开的标签页" placeholder="标签名称或网址" value={query} onValueChange={setQuery} />
+                <input
+                  autoFocus
+                  aria-label={tr("搜索已打开的标签页")}
+                  placeholder={tr("搜索标签页")}
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                />
                 <div className="all-tabs-results">
                   {matchingTabs.length === 0 && (
-                    <p className="favorites-empty">没有匹配的标签页</p>
+                    <p className="favorites-empty">{tr("没有匹配的标签页")}</p>
                   )}
                   {matchingTabs.map((tab) => (
                     <button
@@ -469,10 +488,12 @@ export function WorkspaceTabs({
                         onSelect(tab.id);
                       }}
                     >
-                      <TabIcon kind={tab.kind} favicon={tab.favicon} />
-                      <span>{tabName(tab, saved)}</span>
+                      <TabIcon kind={tab.kind} favicon={tab.favicon}
+                        agent={tab.terminalKind === "claude" || tab.terminalKind === "claude-login" || Boolean(tab.cli_session_id) || Boolean(tab.claude_account_id)}
+                        accountNumber={tab.claudeAccountNumber} />
+                      <span>{tabName(tab, saved, undefined, tr)}</span>
                       {tab.id === active && (
-                        <span className="current-tab-marker">当前</span>
+                        <span className="current-tab-marker">{tr("当前")}</span>
                       )}
                     </button>
                   ))}

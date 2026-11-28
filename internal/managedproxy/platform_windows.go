@@ -115,6 +115,12 @@ func stopRecordedWindowsCore(profile, targetCore string) error {
 		return err
 	}
 	defer windows.CloseHandle(handle)
+	// An exited process stays openable while another handle keeps it, and its
+	// image name can no longer be queried (ERROR_GEN_FAILURE). Its PID cannot be
+	// reused meanwhile, so an exited object here never names a running process.
+	if exited, err := windows.WaitForSingleObject(handle, 0); err == nil && exited == windows.WAIT_OBJECT_0 {
+		return removeStaleCore(profile, path)
+	}
 	image, created, err := identifyCore(handle)
 	if err != nil {
 		return err
@@ -331,7 +337,7 @@ func startWindowsCore(ctx context.Context, profile string, s Store) error {
 	if err := Write(path, b); err != nil {
 		return err
 	}
-	log := diagnostics.New(profile).Stream("proxy", "warn")
+	log := CoreLogStream(diagnostics.New(profile), profile, "warn")
 
 	cmd := exec.Command(core, "-d", Dir(profile), "-f", path)
 	cmd.Env, cmd.Stdout, cmd.Stderr = coreEnvironment(Dir(profile)), log, log

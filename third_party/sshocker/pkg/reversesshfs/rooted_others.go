@@ -19,5 +19,6 @@ func newRootedServer(io.ReadWriteCloser, string, bool, []string) (*sftp.RequestS
 func (*rootedHandlers) Close() error { return nil }
 
 func (*rootedHandlers) sameOpenedRoot(os.FileInfo) bool { return false }
+func (*rootedHandlers) presentAs(Owner)                 {}
 
 func (*rootedHandlers) expectRemove(string) bool { return false }

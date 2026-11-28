@@ -22,22 +22,28 @@ const (
 )
 
 type Job struct {
-	SupersededBy  string         `json:"superseded_by,omitempty"`
-	CanceledBy    string         `json:"canceled_by,omitempty"`
-	Canceled      bool           `json:"canceled,omitempty"`
-	SettingsSaved bool           `json:"settings_saved,omitempty"`
-	SetupProgress *SetupProgress `json:"setup_progress,omitempty"`
-	ID            string         `json:"id"`
-	Label         string         `json:"label,omitempty"`
-	StartedAt     time.Time      `json:"started_at,omitzero"`
-	Kind          string         `json:"kind"`
-	Initiator     string         `json:"initiator,omitempty"`
-	Running       bool           `json:"running"`
-	Message       string         `json:"message"`
-	Error         string         `json:"error,omitempty"`
-	Recovery      string         `json:"recovery,omitempty"`
-	Workspace     string         `json:"workspace,omitempty"`
-	Log           string         `json:"log,omitempty"`
+	Label              string         `json:"label,omitempty"`
+	StartedAt          time.Time      `json:"started_at,omitzero"`
+	Canceled           bool           `json:"canceled,omitempty"`
+	NetworkCheckFailed bool           `json:"network_check_failed,omitempty"`
+	SettingsSaved      bool           `json:"settings_saved,omitempty"`
+	SetupProgress      *SetupProgress `json:"setup_progress,omitempty"`
+	ID                 string         `json:"id"`
+	Kind               string         `json:"kind"`
+	Target             string         `json:"target,omitempty"`
+	Initiator          string         `json:"initiator,omitempty"`
+	Running            bool           `json:"running"`
+	Message            string         `json:"message"`
+	Error              string         `json:"error,omitempty"`
+	Recovery           string         `json:"recovery,omitempty"`
+	Workspace          string         `json:"workspace,omitempty"`
+	Log                string         `json:"log,omitempty"`
+	// SupersededBy names the job that replaced this one; a running job
+	// replaced by a stop is recorded as canceled.
+	SupersededBy string `json:"superseded_by,omitempty"`
+	// CanceledBy names the initiator ("agent", "desktop", "setup") that
+	// canceled or superseded this job.
+	CanceledBy string `json:"canceled_by,omitempty"`
 }
 
 var (
@@ -52,6 +58,7 @@ type jobManager struct {
 	state        Job
 	history      []Job
 	historyFile  string
+	previous     Job
 	cancel       context.CancelFunc
 	cancelBy     string
 	active       *jobExecution
@@ -68,6 +75,10 @@ func (m *jobManager) submit(operation sync.Locker, kind string, pauseVersion uin
 }
 
 func (m *jobManager) submitWithInitiator(operation sync.Locker, kind, initiator string, pauseVersion uint64, prepare func() error, afterSuccess func() error, run func() error) (Job, error) {
+	return m.submitWithInitiatorTarget(operation, kind, "", initiator, pauseVersion, prepare, afterSuccess, run)
+}
+
+func (m *jobManager) submitWithInitiatorTarget(operation sync.Locker, kind, target, initiator string, pauseVersion uint64, prepare func() error, afterSuccess func() error, run func() error) (Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -110,8 +121,13 @@ func (m *jobManager) submitWithInitiator(operation sync.Locker, kind, initiator 
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.afterSuccess = afterSuccess
+	previous := m.state
+	if previous.Canceled && previous.CanceledBy == "" && m.cancelBy != "" {
+		previous.CanceledBy = m.cancelBy
+	}
 	m.cancelBy = ""
-	m.state = Job{ID: nextID, Kind: kind, Initiator: initiator, Label: jobName(kind), StartedAt: time.Now(), Running: true, Message: "正在准备…"}
+	m.state = Job{ID: nextID, Label: jobName(kind), StartedAt: time.Now(), Kind: kind, Target: target, Initiator: initiator, Running: true, Message: "正在准备…"}
+	m.previous = supersededJob(previous, m.state)
 	execution := &jobExecution{owner: m, id: m.state.ID, ctx: ctx, pauseVersion: pauseVersion}
 	execution.log = diagnostics.NewStreamWithConsumer(diagnostics.Default(), "task/"+kind, "info", func(line string) {
 		if m.state.ID == execution.id {
@@ -134,7 +150,7 @@ func (m *jobManager) submitWithInitiator(operation sync.Locker, kind, initiator 
 					}
 					now := time.Now()
 					if p.Operation != "verify" && p.Label == previous.Label && p.Total == previous.Total && p.Received != nil && previous.Received != nil && *p.Received >= *previous.Received && !execution.progressUpdated.IsZero() {
-						p.BytesPerSecond = float64(*p.Received-*previous.Received) / now.Sub(execution.progressUpdated).Seconds()
+						p.BytesPerSecond = transferRate(*p.Received-*previous.Received, now.Sub(execution.progressUpdated), previous.BytesPerSecond)
 					}
 					execution.progressUpdated = now
 					m.state.SetupProgress = p
@@ -183,6 +199,16 @@ func (m *jobManager) submitWithInitiator(operation sync.Locker, kind, initiator 
 		m.finishLocked(execution, err)
 	}()
 	return m.state, nil
+}
+
+// Progress lines read from one pipe buffer arrive microseconds apart. Such an
+// interval measures nothing, and a zero one gives +Inf or NaN, which JSON
+// cannot encode; keep the earlier rate instead.
+func transferRate(bytes int64, elapsed time.Duration, previous float64) float64 {
+	if elapsed < 50*time.Millisecond {
+		return previous
+	}
+	return float64(bytes) / elapsed.Seconds()
 }
 
 func (m *jobManager) finishLocked(execution *jobExecution, err error) {
@@ -234,7 +260,8 @@ func (m *jobManager) finishLocked(execution *jobExecution, err error) {
 		m.state.Message = jobName(m.state.Kind) + "失败"
 		var networkFailure networkCheckError
 		var draftPending staticDraftPendingError
-		if m.state.Kind == "start" && errors.As(err, &networkFailure) {
+		if (m.state.Kind == "start" || m.state.Kind == "rebuild") && errors.As(err, &networkFailure) {
+			m.state.NetworkCheckFailed = true
 			m.state.Message = "环境已启动，联网检查未通过"
 		} else if m.state.SettingsSaved {
 			m.state.Message = "设置已保存，等待环境恢复"
@@ -254,12 +281,59 @@ func (m *jobManager) finishLocked(execution *jobExecution, err error) {
 
 func jobName(kind string) string {
 	names := map[string]string{
-		"start": "启动环境", "stop": "停止环境", "setup": "准备环境", "settings": "应用设置", "project": "连接项目目录", "storage": "迁移环境目录", "restore": "恢复配置", "resources": "应用资源配置", "safety": "检查联网条件", "network-recovery": "恢复联网", "proxy": "应用代理节点", "proxy-network": "恢复代理连接", "environment-update": "更新环境组件", "environment-tools": "更新环境工具", "guest-install": "安装客机系统", "claude-desktop-update": "更新 Claude Desktop", "claude-desktop-install": "安装 Claude Desktop", "claude-desktop-start": "打开 Claude Desktop", "claude-desktop-stop": "关闭 Claude Desktop",
+		"rebuild": "重建本机虚拟机",
+		"start":   "启动环境", "stop": "停止环境", "setup": "准备环境", "settings": "应用设置", "project": "连接项目目录", "storage": "迁移环境目录", "restore": "恢复配置", "resources": "应用资源配置", "safety": "检查联网条件", "network-recovery": "恢复联网", "proxy": "应用代理节点", "proxy-network": "恢复代理连接", "environment-update": "更新环境组件", "environment-tools": "更新环境工具", "claude-desktop-install": "安装 Claude Desktop", "claude-desktop-update": "更新 Claude Desktop", "claude-desktop-start": "打开 Claude Desktop", "claude-desktop-stop": "关闭 Claude Desktop", "desktop-app-install": "安装应用", "desktop-app-update": "更新应用", "desktop-app-remove": "卸载应用", "desktop-app-start": "打开应用", "desktop-app-stop": "关闭应用", "device-reset": "重置环境与换机", "device-reset-restore": "恢复旧环境",
 	}
 	if name := names[kind]; name != "" {
 		return name
 	}
 	return "本次操作"
+}
+
+// supersededJob keeps the replaced job queryable, so a caller polling its own
+// job learns that another submission replaced it instead of losing the record.
+func supersededJob(previous, next Job) Job {
+	if previous.ID == "" {
+		return Job{}
+	}
+	previous.SupersededBy = next.ID
+	if previous.Running {
+		previous.Running = false
+		previous.Canceled = true
+		previous.SetupProgress = nil
+		if previous.CanceledBy == "" && next.Initiator != "" {
+			previous.CanceledBy = next.Initiator
+		}
+		previous.Message = "已取消：已被" + jobName(next.Kind) + "替换"
+		if previous.SettingsSaved {
+			previous.Message = "设置已保存，后续操作已被" + jobName(next.Kind) + "取消"
+		}
+		logMsg := previous.Kind + " canceled; superseded by " + next.Kind
+		if previous.CanceledBy != "" {
+			logMsg += " (" + previous.CanceledBy + ")"
+		}
+		diagnostics.Log("info", "task", logMsg)
+	} else if previous.Canceled && previous.CanceledBy == "" && next.Initiator != "" {
+		previous.CanceledBy = next.Initiator
+	}
+	return previous
+}
+
+// find returns the latest job or the job it replaced.
+func (m *jobManager) find(id string) (Job, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, job := range []Job{m.state, m.previous} {
+		if id != "" && job.ID == id {
+			return job, true
+		}
+	}
+	for _, job := range m.history {
+		if id != "" && job.ID == id {
+			return job, true
+		}
+	}
+	return Job{}, false
 }
 
 func (m *jobManager) snapshot() Job {

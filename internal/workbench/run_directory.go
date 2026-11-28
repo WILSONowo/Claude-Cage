@@ -25,8 +25,9 @@ type runShareClient interface {
 }
 
 type runProjects struct {
-	Ready    bool     `json:"ready"`
-	Projects []string `json:"projects"`
+	Ready    bool           `json:"ready"`
+	Projects []string       `json:"projects"`
+	Groups   []projectGroup `json:"project_groups"`
 }
 
 // RunDirectoryError says why the caller's directory cannot be used. Error is
@@ -79,7 +80,7 @@ func runDirectory(ctx context.Context, profile, hostDir string, client runShareC
 	if !state.Ready {
 		return "", runDirectoryError("Cage 环境尚未就绪，无法确认当前目录是否已共享", false, "Cage 环境尚未就绪，命令没有运行。请在 Cage 中完成启动后重试。")
 	}
-	root := sharedRoot(state, dir)
+	root, workspace := sharedRoot(state, dir)
 	if root == "" {
 		// Not shared: ask, or say how to share.
 		instructions := "在 Cage 的“项目”中添加该文件夹，或在终端中运行 cage run --here 并确认共享；也可以用 --workdir 指定环境中的目录。"
@@ -98,25 +99,33 @@ func runDirectory(ctx context.Context, profile, hostDir string, client runShareC
 		}
 		return guestPath(dir), nil
 	}
-	if err := client.open(ctx, root); err != nil {
+	if err := client.open(ctx, workspace); err != nil {
 		return "", runDirectoryError("无法连接当前目录所在的项目："+firstLine(err), false, "无法连接当前目录所在的项目，命令没有运行：%v", err)
 	}
 	return guestPath(root) + guestRemainder(root, dir), nil
 }
 
-// sharedRoot finds the most specific shared host directory containing dir.
-// Remote client mounts are not paths on this host.
-func sharedRoot(state runProjects, dir string) string {
-	var root string
-	for _, folder := range state.Projects {
+// sharedRoot is the deepest shared folder that holds dir, and the project
+// that folder belongs to. Folders shared from a remote client live in the
+// environment only and never contain a host directory.
+func sharedRoot(state runProjects, dir string) (root, workspace string) {
+	consider := func(folder, owner string) {
 		if folder == "" || isClientMountPath(folder) || !filepath.IsAbs(folder) || !cage.StorageContains(folder, dir) {
-			continue
+			return
 		}
-		if len(folder) > len(root) {
-			root = folder
+		if root == "" || len(folder) > len(root) {
+			root, workspace = folder, owner
 		}
 	}
-	return root
+	for _, group := range state.Groups {
+		for _, folder := range group.Folders {
+			consider(folder, group.Workspace)
+		}
+	}
+	for _, folder := range state.Projects {
+		consider(folder, folder)
+	}
+	return root, workspace
 }
 
 // guestRemainder is dir below root in the environment's spelling: the host's
@@ -170,6 +179,10 @@ func (c agentShareClient) open(ctx context.Context, workspace string) error {
 }
 
 func (c agentShareClient) save(ctx context.Context, folder string) error {
-	_, err := c.call(ctx, "project.open", map[string]any{"workspace": folder, "add": true})
+	name := []rune(filepath.Base(folder))
+	if len(name) > 100 {
+		name = name[:100]
+	}
+	_, err := c.call(ctx, "project.save", projectGroup{Name: string(name), Folders: []string{folder}})
 	return err
 }

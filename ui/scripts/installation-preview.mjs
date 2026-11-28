@@ -5,11 +5,9 @@ import { defaultAppearance } from "../src/appearance-state.mjs";
 
 const port = Number(process.env.CAGE_INSTALL_PREVIEW_PORT || 5208);
 const upstream = new URL(process.env.CAGE_UI_URL || "http://127.0.0.1:5198");
-const hosts = {
-  macos: { system: "macos", version: "26.5", build: "25F71", arch: "arm64", platform: "darwin", bytes: 19769944180, imageBuild: "25F71" },
-  windows: { system: "windows-11", version: "25H2", build: "26200.9711", edition: "Professional", language: "zh-CN", arch: "amd64", platform: "windows", bytes: 5314951294, imageBuild: "26200.6584" },
-  linux: { system: "ubuntu-22.04", version: "22.04", arch: "amd64", platform: "linux", bytes: 650000000 },
-};
+// Every host installs Debian 13; only the host platform differs.
+const imageBytes = 420000000;
+const hosts = { macos: { platform: "darwin" }, windows: { platform: "windows" }, linux: { platform: "linux" } };
 const sessions = new Map();
 const exampleChat = {
   id: "preview-chat", workspace: "/preview/workspace", title: "环境检查",
@@ -150,9 +148,7 @@ http.createServer(async (req, res) => {
     else if (url.pathname.startsWith("/api/cli/sessions")) value = { sessions: [], notice: "" };
     else if (url.pathname === "/api/mobile/account" || url.pathname === "/api/claude-accounts") value = { accounts: [] };
     else if (url.pathname === "/api/proxy") value = { active: true, selected: "preview-node", port: 17896, core_available: true, state: "prepared", sources: [{ id: "preview", name: "预览代理", nodes: [{ id: "preview-node", name: "预览节点", type: "http" }] }] };
-    else if (url.pathname === "/api/environment/guest-systems") value = { fresh: !pending, available: true, system, pending, linux_systems: ["ubuntu-22.04"] };
-    else if (url.pathname === "/api/environment/guest-systems/clone") value = { plan, key: "preview-only", enough_space: scenario !== "space", download_bytes: scenario === "cached" ? 0 : scenario === "resume" ? Math.floor(host.bytes / 3) : host.bytes, minimum_free_gib: 32 + Math.ceil(host.bytes / 1073741824), free_gib: scenario === "space" ? 10 : 120, installation_started: Boolean(pending) };
-    else if (url.pathname === "/api/host/git") value = { state: "ok", ready: true, message: "本机 Git 安全保护已启用。" };
+    else if (url.pathname === "/api/environment/guest-systems") value = { fresh: true, available: false };
     else if (url.pathname === "/api/terminals") value = [];
     else if (url.pathname === "/api/browser/tabs") value = { tabs: [], active: "" };
     else if (url.pathname === "/api/start") { if (scenario === "workbench") session.running=true; else session.installing=true; value={ id: "preview-install", kind: "guest-install", running: true }; }

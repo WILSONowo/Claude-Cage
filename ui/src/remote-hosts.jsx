@@ -1,10 +1,8 @@
-import { PasswordInput } from "./password-input";
 import React, {
   createContext,
   useCallback,
   useContext,
   useEffect,
-  useId,
   useRef,
   useState,
 } from "react";
@@ -19,15 +17,19 @@ import {
 } from "lucide-react";
 import { api, native, nativeAvailable } from "./api";
 import { setClientContext } from "./client-context.mjs";
-import { sameSnapshot } from "./workspace-state.mjs";
-import { AppearanceProvider } from "./appearance";
 import { Modal } from "./modal";
+import { applyInterfaceLanguage } from "./interface-language.mjs";
 import { HostForm } from "./remote-host-form";
+import { SSHConfigImport } from "./ssh-config-import";
 import logo from "./logo.png";
 import "./remote-hosts.css";
+import { translate, useTranslation } from "./interface-language.mjs";
+import { LanguageSettings } from "./language-settings";
 
 const Navigation = createContext(null);
 export const useSSHNavigation = () => useContext(Navigation);
+const windowHidden = () =>
+  document.visibilityState === "hidden" || window.cageWindowVisible === false;
 const identity = (context) =>
   `${context.mode}:${context.connection_id || "disconnected"}`;
 const occupied = (status) =>
@@ -49,27 +51,29 @@ function remember(value) {
   }
 }
 function localSummary(status) {
-  if (!status?.known) return "本机状态待确认";
-  if (status.busy) return "本机正在处理环境操作";
+  if (!status?.known) return translate("本机状态待确认");
+  if (status.busy) return translate("本机正在处理环境操作");
   if (status.live_terminals)
-    return `本机有 ${status.live_terminals} 个活动终端`;
-  if (status.running) return "本机环境正在运行";
-  return status.service_running ? "本机控制服务已启动" : "本机环境已停止";
+    return translate("本机有 {0} 个活动终端", status.live_terminals);
+  if (status.running) return translate("本机环境正在运行");
+  return status.service_running ? translate("本机控制服务已启动") : translate("本机环境已停止");
 }
 
 export function ClientRoot({ children }) {
+  const tr = useTranslation();
+  const [languageReady, setLanguageReady] = useState(false);
   const [context, setContext] = useState(null);
   const [error, setError] = useState("");
   const currentIdentity = useRef(null);
+  const currentText = useRef("");
   const mounted = useRef(false);
-  const lastContext = useRef(null);
   const serial = useRef(0);
   const refresh = useCallback(async () => {
     const query = ++serial.current;
     const value = await api("/client/context");
     if (!mounted.current || query !== serial.current) return value;
     if (!["none", "local", "remote"].includes(value.mode))
-      throw new Error("无法识别工作环境，请更新 Cage。");
+      throw new Error("客户端未返回有效的工作环境，请更新 Cage。");
     const next = identity(value);
     if (currentIdentity.current && currentIdentity.current !== next) {
       // Destroy callbacks, local files in flight and input handlers from the previous generation.
@@ -77,9 +81,12 @@ export function ClientRoot({ children }) {
       return value;
     }
     currentIdentity.current = next;
-    if (!sameSnapshot(value, lastContext.current)) {
-      lastContext.current = value;
-      setClientContext(value);
+    setClientContext(value);
+    // Most polls return the same context; keep the object so the environment
+    // shell does not re-render every two seconds.
+    const text = JSON.stringify(value);
+    if (text !== currentText.current) {
+      currentText.current = text;
       setContext(value);
     }
     setError("");
@@ -87,34 +94,56 @@ export function ClientRoot({ children }) {
   }, []);
   useEffect(() => {
     mounted.current = true;
-    let timer;
+    let timer, started = false, polling = false;
     async function poll() {
+      if (polling) return;
+      polling = true;
+      clearTimeout(timer);
       try {
         await refresh();
       } catch (e) {
         if (mounted.current) setError(e.message);
       }
-      if (mounted.current) timer = setTimeout(poll, 2000);
+      polling = false;
+      // A hidden window only needs to notice a switched connection eventually;
+      // returning to the window refreshes at once.
+      if (mounted.current) timer = setTimeout(poll, windowHidden() ? 10000 : 2000);
     }
+    const shown = () => {
+      if (started && mounted.current && !windowHidden()) void poll();
+    };
+    document.addEventListener("visibilitychange", shown);
+    window.addEventListener("cage-window-visibility", shown);
     (async () => {
       if (location.hash) {
         await api("/session", { token: location.hash.slice(1) });
         history.replaceState(null, "", location.pathname);
       }
+      try {
+        await applyInterfaceLanguage(await api("/client/language"));
+      } catch {
+        // An older controller or an unavailable catalog uses the base UI.
+      }
+      if (!mounted.current) return;
+      setLanguageReady(true);
       window.dispatchEvent(new Event("cage-session-ready"));
+      started = true;
       await poll();
-    })().catch((e) => setError(e.message));
+    })().catch((e) => { setError(e.message); setLanguageReady(true); });
     return () => {
       mounted.current = false;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", shown);
+      window.removeEventListener("cage-window-visibility", shown);
     };
   }, [refresh]);
+  if (!languageReady) return null;
   return (
     <div className="client-shell">
       {error && (
         <div className="client-error error-message" role="alert">
-          {error}
-          <button onClick={() => location.reload()}>重新连接</button>
+          {tr(error)}
+          <button onClick={() => location.reload()}>{tr("重新连接")}</button>
         </div>
       )}
       {context ? (
@@ -123,9 +152,9 @@ export function ClientRoot({ children }) {
         </Environment>
       ) : (
         !error && (
-          <div className="client-loading" role="status">
+          <div className="client-loading">
             <LoaderCircle className="spin" size={18} />
-            正在连接 Cage…
+            {tr("正在连接 Cage…")}
           </div>
         )
       )}
@@ -134,7 +163,7 @@ export function ClientRoot({ children }) {
 }
 
 function Environment({ context, refresh, children }) {
-  const passphraseId = useId();
+  const tr = useTranslation();
   const gateway = Boolean(context.desktop_gateway);
   const local = context.mode === "local" && !context.client_only;
   const remote = context.mode === "remote";
@@ -146,6 +175,7 @@ function Environment({ context, refresh, children }) {
   const [hosts, setHosts] = useState([]);
   const [selected, setSelected] = useState(context.host_id || recent());
   const [form, setForm] = useState(null);
+  const [importSSH, setImportSSH] = useState(false);
   const [remove, setRemove] = useState(null);
   const [stop, setStop] = useState(null);
   const [decision, setDecision] = useState(null);
@@ -157,8 +187,6 @@ function Environment({ context, refresh, children }) {
   const runningAction = useRef(false);
   const serial = useRef(0);
   const secretForTrust = useRef(null);
-  const sidebarPanel = useRef(null);
-  const sidebarOpener = useRef("");
   const shellPresent = useRef(true);
   const acknowledged = useRef(false);
   const awaitingTarget =
@@ -166,17 +194,11 @@ function Environment({ context, refresh, children }) {
   const [stayInSSH, setStayInSSH] = useState(() =>
     sessionStorage.getItem("cage-disconnected-generation") === context.connection_id
   );
-  const defaultLocal = awaitingTarget && !stayInSSH && context.candidate?.mode !== "remote";
-  const showHosts = expanded || (!ready && !defaultLocal);
-  useEffect(() => {
-    if (!sidebarOpener.current) return;
-    if (showHosts) {
-      sidebarPanel.current?.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
-    } else {
-      document.getElementById(sidebarOpener.current)?.focus({ preventScroll: true });
-      sidebarOpener.current = "";
-    }
-  }, [showHosts]);
+  const mayEnterLocal = awaitingTarget && !stayInSSH && context.candidate?.mode !== "remote";
+  const windowOnlyChooser = mayEnterLocal && context.window_only && !expanded;
+  const existingLocal = localStatus?.known && localStatus.service_running && localStatus.controller_id;
+  const defaultLocal = mayEnterLocal && (!context.window_only || (windowOnlyChooser && !context.candidate && existingLocal));
+  const showHosts = expanded || (!ready && !defaultLocal && !windowOnlyChooser);
   const candidate = gateway ? context.candidate : null;
   const verifying = candidate?.connection?.state === "connecting";
   const connection =
@@ -191,8 +213,8 @@ function Environment({ context, refresh, children }) {
   const needsDeploy = connectionHostID === selected && connection?.error_code === "deployment_required";
   const phase = connection?.phase || "";
   const connectingLabel = phase.startsWith("cloud_upload_")
-    ? `正在上传部署包 ${phase.slice("cloud_upload_".length)}%`
-    : { cloud_install: "正在安装云端环境…", cloud_detect: "正在检测服务器…", cloud_start: "正在启动服务…" }[phase] || "正在验证…";
+    ? translate("正在上传部署包 {0}%", phase.slice("cloud_upload_".length))
+    : translate({ cloud_install: "正在安装云端环境…", cloud_detect: "正在检测服务器…", cloud_start: "正在启动服务…" }[phase] || "正在验证…");
   const hostName = remote
     ? context.name || "远程主机"
     : local
@@ -262,7 +284,7 @@ function Environment({ context, refresh, children }) {
       setLocalLocked(e.status === 423);
       setError(
         e.status === 423
-          ? "本机已锁定，请返回本机解锁后再停止环境。"
+          ? "本机环境已锁定。请先返回本机解锁，再停止本机环境。"
           : e.message,
       );
     } finally {
@@ -276,8 +298,7 @@ function Environment({ context, refresh, children }) {
     setPassword("");
     setError("");
   };
-  const openSidebar = (event) => {
-    sidebarOpener.current = event?.currentTarget?.id || "";
+  const openSidebar = () => {
     setExpanded(true);
     setError("");
   };
@@ -321,7 +342,7 @@ function Environment({ context, refresh, children }) {
         if (actual.known && !actual.service_running && !occupied(actual)) {
           setDecision(null);
           throw new Error(
-            "本机环境已停止，请重新连接 SSH 主机。",
+            "本机环境已停止。目标连接未完成，请重新连接 SSH 主机。",
           );
         }
       }
@@ -350,10 +371,7 @@ function Environment({ context, refresh, children }) {
   // explicitly resume a verified candidate without applying another window's choice.
   async function requestTarget(
     mode,
-    item = null,
-    secret = "",
-    cancelled = false,
-    deploy = false,
+    { item = null, secret = "", cancelled = false, deploy = false, controllerID = "" } = {},
   ) {
     setPassword("");
     if (!gateway) {
@@ -374,6 +392,7 @@ function Environment({ context, refresh, children }) {
       ...route(),
       mode,
       ...(item ? { host_id: item.id, passphrase: secret, deploy } : {}),
+      ...(controllerID ? { local_controller_id: controllerID } : {}),
     });
     const request = ++serial.current;
 
@@ -420,7 +439,7 @@ function Environment({ context, refresh, children }) {
     );
     await load();
     setSelected(saved.id);
-    await requestTarget("remote", saved, secret, true);
+    await requestTarget("remote", { item: saved, secret, cancelled: true });
   };
   const disconnect = async () => {
     const next = await api(
@@ -445,14 +464,14 @@ function Environment({ context, refresh, children }) {
     setError("");
     openSidebar();
   };
-  // Enter the ordinary local account/workbench on a fresh desktop launch.
-  // Connecting this control service never invokes /start (the VM stays manual).
+  // A normal app launch may start the local workbench. A window opened by
+  // cage up can only attach to the controller the chooser has observed.
   const attemptedDefault = useRef(false);
   useEffect(() => {
     if (!defaultLocal || attemptedDefault.current) return;
     attemptedDefault.current = true;
-    void act("local", () => requestTarget("local"));
-  }, [defaultLocal]);
+    void act("local", () => requestTarget("local", { controllerID: context.window_only ? existingLocal : "" }));
+  }, [defaultLocal, existingLocal]);
   const localButton = (label) => (
     <button
       disabled={
@@ -464,10 +483,10 @@ function Environment({ context, refresh, children }) {
       onClick={() => act("local", () => requestTarget("local"))}
     >
       <Computer size={16} />
-      {label}
+      {tr(label)}
     </button>
   );
-  const modalOpen = Boolean(form || remove || stop || decision);
+  const modalOpen = Boolean(form || importSSH || remove || stop || decision);
   const decisionBusy = busy === "commit" || busy === "cancel";
   const cancelDecision = () => act("cancel", () => cancel(decision.pending));
   const unlockButton = localLocked && (
@@ -484,14 +503,18 @@ function Environment({ context, refresh, children }) {
             return;
           }
           setExpanded(true);
-          await requestTarget("local", null, "", true);
+          await requestTarget("local", { cancelled: true });
         })
       }
     >
-      返回本机解锁
+      {tr("返回本机解锁")}
     </button>
   );
-  const access = { expanded: showHosts, open: openSidebar };
+  const access = {
+    expanded: showHosts,
+    open: openSidebar,
+    reconnectLocal: gateway ? () => act("local", () => requestTarget("local", { cancelled: true })) : undefined,
+  };
   const showBackground =
     gateway &&
     !local &&
@@ -500,7 +523,6 @@ function Environment({ context, refresh, children }) {
       occupied(localStatus) ||
       localStatus.service_running);
   return (
-    <AppearanceProvider connected={ready}>
     <Navigation.Provider value={access}>
       {!local && !defaultLocal && <header className="client-toolbar">
         {local ? (
@@ -513,13 +535,13 @@ function Environment({ context, refresh, children }) {
         <strong>{ready ? hostName : "Cage"}</strong>
         {ready && (
           <span className="client-toolbar-hint">
-            {remote ? "SSH · 云端运行" : "当前工作环境"}
+            {remote ? tr("SSH · 云端运行") : tr("当前工作环境")}
           </span>
         )}
         {ready && !showHosts && (
-          <button id="open-ssh-toolbar" aria-controls="ssh-hosts" className="ssh-fallback" onClick={openSidebar}>
+          <button className="ssh-fallback" onClick={openSidebar}>
             <Server size={15} />
-            SSH 主机
+            {tr("SSH 主机")}
           </button>
         )}
       </header>}
@@ -529,29 +551,28 @@ function Environment({ context, refresh, children }) {
           <div>
             <strong>
               {occupied(localStatus)
-                ? "本机也在运行"
+                ? tr("本机也在运行")
                 : localSummary(localStatus)}
             </strong>
             {occupied(localStatus) && (
               <span>
                 {localStatus.live_terminals
-                  ? `${localStatus.live_terminals} 个活动终端`
+                  ? tr("{0} 个活动终端", (localStatus.live_terminals))
                   : localStatus.busy
-                    ? "有操作正在进行"
-                    : "正在占用本机资源"}
+                    ? tr("有操作正在进行")
+                    : tr("正在占用本机资源")}
               </span>
             )}
           </div>
           {localStatus.known && localStatus.controller_id && (
             <button
-              className="ssh-stop-action"
               disabled={Boolean(busy)}
               onClick={() => {
                 setError("");
                 setStop(localStatus);
               }}
             >
-              停止本机环境
+              {tr("停止本机环境")}
             </button>
           )}
         </div>
@@ -563,20 +584,20 @@ function Environment({ context, refresh, children }) {
       >
         {showHosts && (
           <aside
-            ref={sidebarPanel} id="ssh-hosts" className="workspace-sidebar ssh-sidebar"
-            aria-label="SSH 主机"
+            className="workspace-sidebar ssh-sidebar"
+            aria-label={tr("SSH 主机")}
           >
             <div className="sidebar-top">
               <span className="sidebar-brand">
                 <Server size={18} />
-                SSH 主机
+                {tr("SSH 主机")}
               </span>
               {ready && (
                 <button
                   className="icon-button"
                   disabled={Boolean(busy) || verifying}
                   onClick={closeSidebar}
-                  aria-label="返回主侧栏"
+                  aria-label={tr("返回工作台侧栏")}
                 >
                   <ArrowLeft size={16} />
                 </button>
@@ -584,136 +605,148 @@ function Environment({ context, refresh, children }) {
             </div>
             <div className="ssh-sidebar-body">
               <div className="ssh-list-heading">
-                <span>已保存的主机</span>
-                {hosts.length > 0 && <button
+                <span>{tr("已保存的主机")}</span>
+                <button
                   className="icon-button"
-                  aria-label="添加远程主机"
-                  title="添加远程主机"
+                  aria-label={tr("添加远程主机")}
+                  title={tr("添加远程主机")}
                   disabled={Boolean(busy)}
                   onClick={() => setForm({ host: null })}
                 >
                   <Plus size={16} />
-                </button>}
-              </div>
-              {hosts.map((item) => (
-                <button
-                  className={`ssh-host-row ${selected === item.id ? "selected" : ""}`}
-                  key={item.id}
-                  title={`${item.name} · ${item.user}@${item.host}:${item.port}`}
-                  aria-pressed={selected === item.id}
-                  disabled={Boolean(busy) || verifying}
-                  onClick={() => choose(item)}
-                >
-                  <Server size={15} />
-                  <span>
-                    <strong>{item.name}</strong>
-                    <small>
-                      {item.user}@{item.host}:{item.port}
-                    </small>
-                  </span>
-                  {context.host_id === item.id && active && (
-                    <Check size={15} aria-label="已连接" />
-                  )}
                 </button>
-              ))}
+              </div>
+              <button disabled={Boolean(busy) || verifying} onClick={() => setImportSSH(true)}>
+                {tr("导入本机 SSH 配置")}
+              </button>
+              {hosts.map((item) => {
+                const isSelected = selected === item.id;
+                const isConnected = context.host_id === item.id && active;
+                return (
+                  <div className={`ssh-host-item${isSelected ? " is-selected" : ""}`} key={item.id}>
+                    <button
+                      className={`ssh-host-row ${isSelected ? "selected" : ""}`}
+                      aria-pressed={isSelected}
+                      disabled={Boolean(busy) || verifying}
+                      onClick={() => choose(item)}
+                    >
+                      <Server size={15} />
+                      <span>
+                        <strong>{item.name}</strong>
+                        <small>
+                          {item.user}@{item.host}:{item.port}
+                        </small>
+                      </span>
+                      {isConnected && (
+                        <Check size={15} aria-label={tr("已连接")} />
+                      )}
+                    </button>
+                    {isSelected && host && (
+                      <section className="ssh-host-actions ssh-host-actions--inline" aria-label={tr("所选主机操作")}>
+                        {host.auth.kind === "key_file" && !hostConnected && (
+                          <label>
+                            {tr("密钥口令（如果已设置）")}
+                            <input
+                              type="password"
+                              autoComplete="off"
+                              disabled={Boolean(busy)}
+                              value={password}
+                              onChange={(e) => setPassword(e.target.value)}
+                            />
+                          </label>
+                        )}
+                        {hostConnected ? (
+                          <button
+                            disabled={Boolean(busy)}
+                            onClick={() => act("disconnect", disconnect)}
+                          >
+                            {tr("断开连接")}
+                          </button>
+                        ) : (
+                          !pinnedFailure && (
+                            <button
+                              className="primary"
+                              disabled={
+                                Boolean(busy) || verifying || Boolean(decision)
+                              }
+                              onClick={() =>
+                                act("verify", () =>
+                                  requestTarget("remote", {
+                                    item: host,
+                                    secret: password || (needsDeploy && secretForTrust.current?.id === host.id ? secretForTrust.current.secret : ""),
+                                    deploy: needsDeploy,
+                                  }),
+                                )
+                              }
+                            >
+                              {busy === "verify" || verifying
+                                ? connectingLabel
+                                : needsDeploy ? tr("部署并连接") : tr("连接此主机")}
+                            </button>
+                          )
+                        )}
+                        <div className="remote-button-row">
+                          <button
+                            disabled={Boolean(busy) || hostConnected || verifying}
+                            onClick={() =>
+                              act("edit", async () => {
+                                if (candidate?.connection.host_id === host.id)
+                                  await cancel(candidate);
+                                setForm({ host });
+                              })
+                            }
+                          >
+                            {tr("编辑")}
+                          </button>
+                          <button
+                            disabled={Boolean(busy) || hostConnected || verifying}
+                            onClick={() =>
+                              act("remove-prompt", async () => {
+                                if (candidate?.connection.host_id === host.id)
+                                  await cancel(candidate);
+                                setRemove(host);
+                              })
+                            }
+                          >
+                            {tr("移除连接")}
+                          </button>
+                        </div>
+                      </section>
+                    )}
+                  </div>
+                );
+              })}
               {!hosts.length && (
                 <div className="ssh-empty">
-                  <p>还没有远程主机</p>
-                  <button className="primary" disabled={Boolean(busy)} onClick={() => setForm({ host: null })}>
-                    <Plus size={16} />
-                    添加远程主机
+                  <p>{tr("还没有远程主机")}</p>
+                  <button onClick={() => setForm({ host: null })}>
+                    <Plus size={14} />
+                    {tr("添加主机")}
                   </button>
                 </div>
               )}
-              {host && (
-                <section className="ssh-host-actions" aria-label="所选主机操作">
-                  {host.auth.kind === "key_file" && !hostConnected && (
-                    <div className="secret-field">
-                      <label htmlFor={passphraseId}>密钥口令（如果已设置）</label>
-                      <PasswordInput
-                        key={host.id}
-                        id={passphraseId}
-                        label="密钥口令"
-                        autoComplete="off"
-                        disabled={Boolean(busy)}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                      />
-                    </div>
-                  )}
-                  {hostConnected ? (
-                    <button
-                      disabled={Boolean(busy)}
-                      onClick={() => act("disconnect", disconnect)}
-                    >
-                      断开连接
-                    </button>
-                  ) : (
-                    !pinnedFailure && (
-                      <button
-                        className="primary"
-                        disabled={
-                          Boolean(busy) || verifying || Boolean(decision)
-                        }
-                        onClick={() =>
-                          act("verify", () =>
-                            requestTarget("remote", host, password || (needsDeploy && secretForTrust.current?.id === host.id ? secretForTrust.current.secret : ""), false, needsDeploy),
-                          )
-                        }
-                      >
-                        {busy === "verify" || verifying
-                          ? connectingLabel
-                          : needsDeploy ? "部署并连接" : "连接此主机"}
-                      </button>
-                    )
-                  )}
-                  <div className="ssh-action-row">
-                    <button
-                      disabled={Boolean(busy) || hostConnected || verifying}
-                      onClick={() =>
-                        act("edit", async () => {
-                          if (candidate?.connection.host_id === host.id)
-                            await cancel(candidate);
-                          setForm({ host });
-                        })
-                      }
-                    >
-                      编辑
-                    </button>
-                    <button
-                      disabled={Boolean(busy) || hostConnected || verifying}
-                      onClick={() =>
-                        act("remove-prompt", async () => {
-                          if (candidate?.connection.host_id === host.id)
-                            await cancel(candidate);
-                          setRemove(host);
-                        })
-                      }
-                    >
-                      移除连接
-                    </button>
-                  </div>
-                </section>
-              )}
               {!context.client_only && (!local || localLost) && (
                 <div className="ssh-local-action">
-                  {localButton("打开本机 Cage")}
+                  {localButton("进入本机工作台")}
                 </div>
+              )}
+              {!context.client_only && local && (
+                <p className="ssh-help">{tr("云端连接就绪后再切换工作台。")}</p>
               )}
               {error && !decision && !stop && !remove && (
                 <p className="error-message" role="alert">
-                  {error}
+                  {tr(error)}
                 </p>
               )}
               {connection?.state === "failed" &&
                 (!connectionHostID || connectionHostID === selected) && (
-                  <div className={`ssh-connection${pinnedFailure ? " ssh-key-check" : " error-message"}`} role="alert">
+                  <div className="ssh-connection" role="alert">
                     <strong>
-                      {connection.message || "连接失败，请重试。"}
+                      {connection.message || tr("连接失败，请重试。")}
                     </strong>
                     {pinnedFailure && (
                       <>
-                        <p>请与服务器管理员核对“{host?.name}”的主机指纹。</p>
+                        <p>{tr("请与服务器管理员核对“")}{host?.name}{tr("”的主机指纹。")}</p>
                         <code>
                           {connection.host_key.algorithm}
                           <br />
@@ -725,7 +758,7 @@ function Environment({ context, refresh, children }) {
                           onClick={() => act("trust", trust)}
                         >
                           <ShieldCheck size={15} />
-                          确认指纹并信任
+                          {tr("我已核对指纹，信任此主机")}
                         </button>
                       </>
                     )}
@@ -733,25 +766,25 @@ function Environment({ context, refresh, children }) {
                 )}
               {remote && !active && !connection?.message && (
                 <p className="ssh-help" role="status">
-                  连接已断开，请重连后检查云端任务。
+                  {tr("连接已断开。请重新连接并核对云端任务。")}
                 </p>
               )}
               {gateway && candidate && !decision && (
-                <div className="ssh-candidate-actions">
+                <>
                   {candidate.connection?.state === "connected" && !busy && (
                     <button
                       onClick={() => act("verify", () => verified(candidate))}
                     >
-                      继续连接
+                      {tr("继续连接")}
                     </button>
                   )}
                   <button
                     disabled={decisionBusy}
                     onClick={() => cancel().catch((e) => setError(e.message))}
                   >
-                    取消此次连接
+                    {tr("取消此次连接")}
                   </button>
-                </div>
+                </>
               )}
             </div>
           </aside>
@@ -759,58 +792,61 @@ function Environment({ context, refresh, children }) {
         {ready ? (
           <div className="client-workbench">{children}</div>
         ) : defaultLocal && !error && candidate?.connection?.state !== "failed" && !expanded ? (
-          <div className="client-loading" role="status">正在打开 Cage…</div>
+          <div className="client-loading" role="status">{tr("正在打开 Cage 工作台…")}</div>
         ) : (
           <main className="environment-picker">
-            <div>
+            <div className="environment-picker-header">
+              <div className="startup-language-slot"><LanguageSettings compact /></div>
+            </div>
+            <div className="environment-picker-body">
               <img className="environment-logo" src={logo} alt="" />
               <h1>
                 {localLost
-                  ? "重新连接本机 Cage"
+                  ? tr("重新连接本机工作台")
                   : remote && !active
-                    ? "重新连接 SSH 主机"
-                    : defaultLocal ? "尚未连接本机 Cage" : "连接 SSH 主机"}
+                    ? tr("重新连接 SSH 主机")
+                    : defaultLocal ? tr("本机工作台连接未完成") : windowOnlyChooser ? tr("选择工作环境") : tr("连接 SSH 主机")}
               </h1>
               <p>
                 {context.client_only
-                  ? "首次连接可在服务器上部署 Cage。项目保存在服务器上，应用和网络由服务器管理。"
-                  : "项目、应用和网络由所选主机管理。"}
+                  ? tr("通过 SSH 连接服务器，首次连接可自动部署 Cage。项目、应用和网络由服务器管理。")
+                  : tr("本机和 SSH 主机使用同一个工作台。项目、应用和网络由选中的环境管理。")}
               </p>
               {!context.client_only &&
                 localStatus?.known &&
                 localStatus.available === false &&
                 !localStatus.service_running && (
-                  <p>本机组件不可用，请连接 SSH 主机。</p>
+                  <p>{tr("本机运行组件不可用，可通过 SSH 连接服务器。")}</p>
                 )}
               {!showHosts && error && (
                 <p className="error-message" role="alert">
-                  {error}
+                  {tr(error)}
                 </p>
               )}
               <div className="environment-actions">
                 {!context.client_only &&
                   (!showHosts || localLost) &&
-                  localButton("重新连接本机")}
+                  localButton(windowOnlyChooser ? "进入本机工作台" : "重新连接本机")}
                 {!showHosts && (
-                  <button id="open-ssh-picker" aria-controls="ssh-hosts" disabled={Boolean(busy)} onClick={openSidebar}>
+                  <button disabled={Boolean(busy)} onClick={openSidebar}>
                     <Server size={16} />
-                    连接 SSH 主机
+                    {tr("连接 SSH 主机")}
                   </button>
                 )}
               </div>
               {!showHosts && hosts.length > 0 && (
                 <div className="environment-recent">
-                  <h2>已保存的主机</h2>
+                  <h2>{tr("已保存的主机")}</h2>
                   {hosts.map((item) => (
                     <button key={item.id} onClick={() => choose(item)}>
                       <Server size={15} />
-                      <span>{item.name}</span>
-                      {recent() === item.id && <small>上次使用</small>}
+                      {item.name}
+                      {recent() === item.id && <small>{tr("上次使用")}</small>}
                     </button>
                   ))}
                 </div>
               )}
-              {busy === "local" && <p role="status">正在连接本机 Cage…</p>}
+              {busy === "local" && <p role="status">{tr("正在连接本机工作台…")}</p>}
               {!showHosts && candidate?.connection?.state === "failed" && (
                 <p role="alert" className="error-message">
                   {candidate.connection.message}
@@ -833,17 +869,28 @@ function Environment({ context, refresh, children }) {
           }}
         />
       )}
+      {importSSH && (
+        <SSHConfigImport
+          platform={context.client_platform}
+          onClose={() => setImportSSH(false)}
+          onSaved={async (added) => {
+            await load();
+            if (added.length) setSelected(added[0].id);
+            setPassword("");
+          }}
+        />
+      )}
       {remove && (
         <Modal
-          title="移除 SSH 主机"
+          title={tr("移除 SSH 主机")}
           onClose={busy ? undefined : () => setRemove(null)}
           footer={
             <>
               <button disabled={Boolean(busy)} onClick={() => setRemove(null)}>
-                取消
+                {tr("取消")}
               </button>
               <button
-                className="primary ssh-stop-action"
+                className="primary"
                 disabled={Boolean(busy)}
                 onClick={() =>
                   act("remove", async () => {
@@ -858,25 +905,25 @@ function Environment({ context, refresh, children }) {
                   })
                 }
               >
-                确认移除
+                {tr("确认移除")}
               </button>
             </>
           }
         >
-          <div className="modal-body ssh-dialog-body">
-            <p>移除“{remove.name}”的本机连接配置？云端文件和任务会保留。</p>
-            {error && <p className="error-message" role="alert">{error}</p>}
+          <div className="ssh-dialog-body">
+            <p>{tr("移除“")}{remove.name}{tr("”的本机连接配置？云端文件和任务会保留。")}</p>
+            {error && <p role="alert">{tr(error)}</p>}
           </div>
         </Modal>
       )}
       {decision && (
         <Modal
-          title="切换到 SSH 主机"
+          title={tr("切换到 SSH 主机")}
           onClose={decisionBusy ? undefined : cancelDecision}
           footer={
             <>
               <button disabled={decisionBusy} onClick={cancelDecision}>
-                取消
+                {tr("取消")}
               </button>
               <button
                 disabled={decisionBusy}
@@ -886,10 +933,10 @@ function Environment({ context, refresh, children }) {
                   )
                 }
               >
-                保留本机运行
+                {tr("保留本机运行")}
               </button>
               <button
-                className="primary ssh-stop-action"
+                className="primary"
                 disabled={
                   decisionBusy ||
                   !decision.status.known ||
@@ -901,31 +948,32 @@ function Environment({ context, refresh, children }) {
                   )
                 }
               >
-                停止本机并连接
+                {tr("停止本机并连接")}
               </button>
             </>
           }
         >
-          <div className="modal-body ssh-dialog-body">
-            <p className="ssh-verified"><Check size={16} aria-hidden="true" /><span>已验证{" "}
+          <div className="ssh-dialog-body">
+            <p>
+              <Check size={16} />{" " + tr("已验证")}{" "}
               {hosts.find(
                 (h) =>
                   h.id ===
                   (decision.pending.connection?.host_id ||
                     decision.pending.host_id),
-              )?.name || "目标主机"}{" "}
-              的 SSH 与 Cage 服务。</span>
+              )?.name || tr("目标主机")}{" "}
+              {tr("的 SSH 与 Cage 服务。")}
             </p>
             <p>
               <strong>{localSummary(decision.status)}。</strong>{" "}
-              停止本机环境会结束终端任务，未保存的内容可能丢失。也可先保留运行，稍后从远程界面停止。
+              {tr("停止本机会结束终端任务并释放资源，未保存的内容可能丢失。选择保留后可以在云端工作台稍后停止。")}
             </p>
             {busy === "commit" && (
-              <p role="status">正在切换环境…</p>
+              <p role="status">{tr("正在确认环境切换，请稍候…")}</p>
             )}
             {error && (
               <p role="alert" className="error-message">
-                {error}
+                {tr(error)}
               </p>
             )}
             {unlockButton}
@@ -934,15 +982,15 @@ function Environment({ context, refresh, children }) {
       )}
       {stop && (
         <Modal
-          title="停止本机环境？"
+          title={tr("停止本机环境？")}
           onClose={busy ? undefined : () => setStop(null)}
           footer={
             <>
               <button disabled={Boolean(busy)} onClick={() => setStop(null)}>
-                取消
+                {tr("取消")}
               </button>
               <button
-                className="primary ssh-stop-action"
+                className="primary"
                 disabled={Boolean(busy)}
                 onClick={() =>
                   act("stop", async () => {
@@ -955,20 +1003,20 @@ function Environment({ context, refresh, children }) {
                   })
                 }
               >
-                确认停止本机
+                {tr("确认停止本机")}
               </button>
             </>
           }
         >
-          <div className="modal-body ssh-dialog-body">
+          <div className="ssh-dialog-body">
             <p>
               {localSummary(stop)}
-              。停止后，本机终端任务会结束，未保存的内容可能丢失。云端任务继续运行。
+              {tr("。停止将结束本机终端任务并释放资源，未保存的内容可能丢失。云端任务继续运行。")}
             </p>
-            {busy === "stop" && <p role="status">正在停止本机环境…</p>}
+            {busy === "stop" && <p role="status">{tr("正在停止本机环境…")}</p>}
             {error && (
               <p role="alert" className="error-message">
-                {error}
+                {tr(error)}
               </p>
             )}
             {unlockButton}
@@ -976,6 +1024,5 @@ function Environment({ context, refresh, children }) {
         </Modal>
       )}
     </Navigation.Provider>
-    </AppearanceProvider>
   );
 }

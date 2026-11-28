@@ -123,9 +123,9 @@ func TestPinnedMacOSRestoreChecksPrivateInstallerInput(t *testing.T) {
 	assert.NilError(t, os.WriteFile(source, []byte("selected"), 0o600))
 	got, err := verifiedMacOSIPSW(t.Context(), inst)
 	assert.NilError(t, err)
-	realTarget, err := filepath.EvalSymlinks(target)
+	physical, err := filepath.EvalSymlinks(target)
 	assert.NilError(t, err)
-	assert.Equal(t, got, realTarget)
+	assert.Equal(t, got, physical)
 	assert.NilError(t, os.WriteFile(source, []byte("changed again"), 0o600))
 	data, err := os.ReadFile(target)
 	assert.NilError(t, err)
@@ -136,36 +136,20 @@ func TestPinnedMacOSRestoreChecksPrivateInstallerInput(t *testing.T) {
 	assert.NilError(t, err)
 }
 
-func TestMacOSRestoreMediaThroughStorageSymlink(t *testing.T) {
-	physical := filepath.Join(t.TempDir(), "external", "state")
-	instance := filepath.Join(physical, "lima", "mac")
-	assert.NilError(t, os.MkdirAll(instance, 0o700))
+func TestMacOSRestoreImageUsesPhysicalPathBehindStorageSymlink(t *testing.T) {
+	// Custom storage keeps LIMA_HOME behind a symlink. Virtualization.framework
+	// rejects a restore image reached through it with VZErrorDomain 10005.
+	physicalDir := t.TempDir()
 	logical := filepath.Join(t.TempDir(), "state")
-	assert.NilError(t, os.Symlink(physical, logical))
-	logicalInstance := filepath.Join(logical, "lima", "mac")
-	assert.NilError(t, os.WriteFile(filepath.Join(instance, filenames.Image), []byte("selected"), 0o600))
-	expected, err := filepath.EvalSymlinks(instance)
+	assert.NilError(t, os.Symlink(physicalDir, logical))
+	assert.NilError(t, os.WriteFile(filepath.Join(physicalDir, filenames.Image), []byte("selected"), 0o600))
+	inst := &limatype.Instance{Dir: logical, Config: &limatype.LimaYAML{}}
+	got, err := verifiedMacOSIPSW(t.Context(), inst)
 	assert.NilError(t, err)
-	expected = filepath.Join(expected, filenames.ImageIPSW)
-
-	// Hardware model discovery and the installer must both use the real path.
-	path, err := macOSIPSWPath(logicalInstance)
+	want, err := filepath.EvalSymlinks(filepath.Join(physicalDir, filenames.ImageIPSW))
 	assert.NilError(t, err)
-	assert.Equal(t, path, expected)
-	for _, images := range [][]limatype.Image{
-		nil,
-		{{File: limatype.File{Location: "/selected.ipsw", Digest: digest.FromString("selected")}}},
-	} {
-		inst := &limatype.Instance{Dir: logicalInstance, Config: &limatype.LimaYAML{Images: images}}
-		path, err = verifiedMacOSIPSW(t.Context(), inst)
-		assert.NilError(t, err)
-		assert.Equal(t, path, expected)
-		assert.Equal(t, inst.Dir, logicalInstance)
-	}
-	// The extension is a hard link, not another symbolic link for Apple to follow.
-	original, err := os.Stat(filepath.Join(instance, filenames.Image))
+	assert.Equal(t, got, want)
+	got, err = restoreImagePath(logical)
 	assert.NilError(t, err)
-	installer, err := os.Lstat(expected)
-	assert.NilError(t, err)
-	assert.Assert(t, installer.Mode().IsRegular() && os.SameFile(original, installer))
+	assert.Equal(t, got, want)
 }

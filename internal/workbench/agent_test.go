@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/guestos"
+	"github.com/sylvinus/agent-vm/internal/guestprofile"
 )
 
 func agentTestController(t *testing.T) *Server {
@@ -66,6 +66,23 @@ func TestAgentAuthenticationAndLockedAccount(t *testing.T) {
 	}
 }
 
+// A profile without an account asks for account.create, not account.unlock.
+func TestAgentMissingAccountAsksForCreate(t *testing.T) {
+	s := agentTestController(t)
+	s.account.lock()
+	s.account.mu.Lock()
+	s.account.record = nil
+	s.account.mu.Unlock()
+	_, err := AgentCall(context.Background(), s.configPath, "settings.get", nil)
+	var ae *AgentError
+	if !errors.As(err, &ae) || ae.Code != "account_missing" || ae.NextAction != "account.create" || ae.HTTPStatus != 423 {
+		t.Fatalf("missing account: %#v", err)
+	}
+	if w := request(s, "GET", "/api/settings", "", "", true); w.Code != 423 || w.Header().Get("X-Cage-Recovery") != accountMissingRecovery {
+		t.Fatalf("missing account response: %d %q", w.Code, w.Header().Get("X-Cage-Recovery"))
+	}
+}
+
 func TestAgentSettingsPatchPreservesOmittedFields(t *testing.T) {
 	s := agentTestController(t)
 	s.preferences.ClaudeTerminalCommand = "claude --verbose"
@@ -98,6 +115,32 @@ func TestAgentSettingsPatchPreservesOmittedFields(t *testing.T) {
 		if _, err := AgentCall(context.Background(), s.configPath, "settings.patch", json.RawMessage(input)); err == nil {
 			t.Fatal("accepted invalid patch", input)
 		}
+	}
+}
+
+func TestInstallPreferenceWithProvisionedGuestDoesNotRevalidateEgress(t *testing.T) {
+	s := agentTestController(t)
+	if _, err := guestprofile.Create(s.profile, guestprofile.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	setupUnreachableManagedProxy(t, s)
+	patch := func(input string) Job {
+		t.Helper()
+		if _, err := AgentCall(t.Context(), s.configPath, "settings.patch", json.RawMessage(input)); err != nil {
+			t.Fatal(err)
+		}
+		return awaitJobIdle(t, &s.jobs)
+	}
+	result := patch(`{"patch":{"install_tls12_compat":true}}`)
+	if result.Error != "" || !s.preferences.InstallTLS12Compat {
+		t.Fatalf("install preference was not saved with the egress offline: %s", result.Error)
+	}
+	if _, err := os.Stat(filepath.Join(s.profile, "previous-profile.json")); !os.IsNotExist(err) {
+		t.Fatalf("preference-only change entered the environment replacement path: %v", err)
+	}
+	result = patch(`{"patch":{"exit_policy":{"mode":"static","scope":"country","ip":"8.8.8.8"}}}`)
+	if result.Error == "" || result.SettingsSaved {
+		t.Fatal("a real egress policy change was saved without validating the offline route")
 	}
 }
 
@@ -175,14 +218,6 @@ func TestAgentNoImplicitStartAndUnknownInput(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("read created profile")
 	}
-	for _, path := range []string{"/api/agent/settings", "/api/agent/jobs/012345abcdef"} {
-		if !macOSWorkbenchRoute(path) || !windowsWorkbenchRoute(path) {
-			t.Fatal("missing native platform route", path)
-		}
-	}
-	if !macOSSetupRoute("/api/agent/jobs/012345abcdef") {
-		t.Fatal("cannot track first setup")
-	}
 }
 
 func TestAgentCannotFollowSelectedRemote(t *testing.T) {
@@ -215,15 +250,9 @@ func TestAgentRejectsOtherConfigFileInSameProfile(t *testing.T) {
 }
 
 func TestAgentNativeDiagnosticExport(t *testing.T) {
-	for _, system := range []string{"linux", "macos", "windows"} {
+	for _, system := range []string{"linux"} {
 		t.Run(system, func(t *testing.T) {
 			s := agentTestController(t)
-			if system == "macos" {
-				s.macosGuest = &guestos.MacOSProfile{Instance: "test", User: "test"}
-			}
-			if system == "windows" {
-				s.windowsGuest = &guestos.WindowsProfile{}
-			}
 			s.account.lock()
 			path := filepath.Join(t.TempDir(), "diagnostics.zip")
 			if err := ExportAgentDiagnostics(s.configPath, path); err != nil {
@@ -260,6 +289,19 @@ func TestAgentNativeDiagnosticExport(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAgentTrustedLoginOmitsRejectedCreate(t *testing.T) {
+	for _, op := range AgentOperations() {
+		if op.Name != "client.trusted-login" {
+			continue
+		}
+		if strings.Contains(strings.ReplaceAll(op.Description, "account.create", ""), "create") || !strings.Contains(op.Description, "account.create") {
+			t.Fatalf("trusted-login advertises an action the launcher rejects: %q", op.Description)
+		}
+		return
+	}
+	t.Fatal("client.trusted-login is not listed")
 }
 
 func TestAgentStartRejectedDuringDesktopOnboardingAndAllowedHeadless(t *testing.T) {
@@ -307,6 +349,7 @@ func TestAgentStartRejectedDuringDesktopOnboardingAndAllowedHeadless(t *testing.
 		t.Fatalf("stale onboarding guard remained active: %v", err)
 	}
 }
+
 func TestAgentJobExposesInitiatorAndCanceledByWhenStoppedByDesktop(t *testing.T) {
 	s := agentTestController(t)
 	started, canceled := make(chan struct{}), make(chan struct{})
@@ -357,4 +400,60 @@ func requestWithHeader(s *Server, method, path, body, header, value string) *htt
 	w := httptest.NewRecorder()
 	s.handler().ServeHTTP(w, r)
 	return w
+}
+
+func TestAgentReleasesDesktopOnboardingWithoutQuittingWindow(t *testing.T) {
+	s := agentTestController(t)
+	desktopActive := func() bool {
+		t.Helper()
+		raw, err := AgentCall(context.Background(), s.configPath, "initialization.status", nil)
+		var view initializationView
+		if err != nil || json.Unmarshal(raw, &view) != nil {
+			t.Fatalf("initialization.status: %s %v", raw, err)
+		}
+		return view.DesktopActive
+	}
+	poll := func() {
+		t.Helper()
+		for _, path := range []string{"/api/status", "/api/environment/initialization"} {
+			if w := requestWithHeader(s, "GET", path, "", jobInitiatorHeader, jobInitiatorSetup); w.Code != 200 {
+				t.Fatalf("setup poll %s: %d %s", path, w.Code, w.Body.String())
+			}
+		}
+	}
+	poll()
+	if !desktopActive() {
+		t.Fatal("onboarding poll did not claim the lease")
+	}
+	if _, err := AgentCall(context.Background(), s.configPath, "initialization.set", json.RawMessage(`{"action":"release"}`)); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.profile, "initialization.json")); err != nil {
+		t.Fatal("release did not record the started setup, so a reopened window would claim it again", err)
+	}
+	// The still-open onboarding screen keeps polling.
+	poll()
+	if desktopActive() {
+		t.Fatal("onboarding polling reclaimed a released lease")
+	}
+	var ae *AgentError
+	if _, err := AgentCall(context.Background(), s.configPath, "environment.start", json.RawMessage(`{"guest_system":"macos"}`)); !errors.As(err, &ae) || strings.Contains(ae.Message, "首次引导") {
+		t.Fatalf("released onboarding still blocked the agent: %v", err)
+	}
+	// Starting the install from the window takes setup back.
+	if w := initializationRequest(s, "install", true); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if !desktopActive() {
+		t.Fatal("a desktop install did not reclaim onboarding")
+	}
+	if _, err := AgentCall(context.Background(), s.configPath, "environment.start", json.RawMessage(`{}`)); !errors.As(err, &ae) || ae.Code != "state_conflict" {
+		t.Fatalf("agent start during reclaimed onboarding: %v", err)
+	}
+}
+
+func TestAgentAuthenticationFailureOpensDesktop(t *testing.T) {
+	if e := agentHTTPError(401); e.Code != "authentication_failed" || e.NextAction != "open_desktop" {
+		t.Fatalf("rejected session points at a controller restart: %+v", e)
+	}
 }

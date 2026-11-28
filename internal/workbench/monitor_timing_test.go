@@ -51,6 +51,9 @@ func monitorTimingRecords(t *testing.T, s *Server, kind string) []map[string]str
 
 func TestNetworkMonitorRecordsRepeatedLockSkips(t *testing.T) {
 	s := testServer(t)
+	previous := physicalProxyInterface
+	physicalProxyInterface = func(context.Context) (string, error) { return "en0", nil }
+	defer func() { physicalProxyInterface = previous }()
 	s.ready = true
 	s.safety.VerifiedAt = time.Now().Add(-85 * time.Second)
 	s.safety.Gate = &cage.GateStatus{Mode: cage.GateOpen, Until: time.Now().Add(5 * time.Second)}
@@ -184,9 +187,36 @@ func TestMonitorTimingRecordsRenewalAndSkips(t *testing.T) {
 	s.monitorSafety()
 	s.networkPaused = true
 	s.monitorSafety()
+	s.monitorSafety()
 	records = monitorTimingRecords(t, s, "safety")
 	if len(records) != 2 || records[0]["result"] != "not_due" || records[1]["result"] != "network_paused" {
 		t.Fatalf("skip reasons were lost: %v", records)
+	}
+}
+
+func TestClosedGateLogsEachGenerationAndFault(t *testing.T) {
+	s, gate := grantedToolUpdateServer(t)
+	s.safety.VerifiedAt = time.Time{}
+	gate.Close("offline")
+	s.monitorSafety()
+	s.monitorSafety()
+	gate.Close("new offline decision")
+	s.monitorSafety()
+	records := monitorTimingRecords(t, s, "safety")
+	if len(records) != 2 || records[1]["result"] != "gate_closed" || records[1]["unrecorded_steady_rounds"] != "1" {
+		t.Fatalf("stable closed gate and a new generation: %v", records)
+	}
+	if err := gate.BeginCheck(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.SetFault(true); err != nil {
+		t.Fatal(err)
+	}
+	s.monitorSafety()
+	s.monitorSafety()
+	records = monitorTimingRecords(t, s, "safety")
+	if len(records) != 4 || records[2]["result"] != "gate_not_open" || records[3]["result"] != "gate_not_open" {
+		t.Fatalf("fault rounds must be recorded: %v", records)
 	}
 }
 
@@ -199,12 +229,13 @@ func TestNetworkMonitorRecordsAllOuterStages(t *testing.T) {
 		return "en0", nil
 	}
 	defer func() { physicalProxyInterface = previous }()
-	s.monitorNetworkTick()
+	var skipped int
+	s.runNetworkMonitorTick(context.Background(), &skipped)
 	records := monitorTimingRecords(t, s, "network")
 	if len(records) != 1 {
 		t.Fatalf("missing network round: %v", records)
 	}
-	for _, stage := range []string{"physical_interface", "proxy_health", "safety", "recovery", "subscriptions"} {
+	for _, stage := range []string{"physical_interface", "physical_interface_apply", "proxy_health", "recovery", "subscriptions"} {
 		if records[0][stage+"_ms"] == "" {
 			t.Fatalf("missing %s timing: %v", stage, records[0])
 		}
@@ -250,16 +281,6 @@ func TestNetworkMonitorProbesOutsideOperationLock(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("network monitor did not stop after cancellation")
-	}
-}
-
-func markTestVMRunning(t *testing.T, s *Server) {
-	t.Helper()
-	if err := writePrivate(filepath.Join(s.instanceDir(), "cage-running.json"), map[string]int{"pid": os.Getpid()}); err != nil {
-		t.Fatal(err)
-	}
-	if !s.vmRunning() {
-		t.Fatal("test VM record was not accepted")
 	}
 }
 

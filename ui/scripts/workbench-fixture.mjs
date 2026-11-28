@@ -2,9 +2,8 @@
 import { createRequire } from "node:module";
 import { defaultAppearance, presets } from "../src/appearance-state.mjs";
 const require = createRequire(import.meta.url);
-function validNewPassword(password, mac) {
-  if (typeof password !== "string" || !password || password.length > 256 || password.includes("\0")) return false;
-  return !mac || (password.length >= 8 && /^[ -~]+$/.test(password));
+function validNewPassword(password) {
+  return typeof password === "string" && password.length >= 1 && password.length <= 256 && !password.includes("\0");
 }
 export async function createWorkbench({
   viewport = { width: 1280, height: 850 },
@@ -53,13 +52,6 @@ export async function createWorkbench({
     chosenFolder: "/Users/shihao/Projects/design-lab",
     failSave: false,
     failJob: false,
-    hostGit: {
-      state: "ok",
-      ready: true,
-      can_enable: false,
-      message: "本机 Git 安全保护已启用。",
-    },
-    failHostGit: false,
     saves: [],
     requests: [],
     terminalConnections: 0,
@@ -139,7 +131,7 @@ export async function createWorkbench({
       const action = path.split("/").at(-1);
       if (!["create", "unlock"].includes(action) && !state.account.unlocked) return route.fulfill({ status: 423, body: "请先解锁 Cage" });
       if (action === "create") {
-        if (state.account.exists || !body.username?.trim() || !validNewPassword(body.password, state.account.macos_account_host) || body.password !== body.confirm_password) return route.fulfill({ status: 400, body: "账户信息无效" });
+        if (state.account.exists || !body.username?.trim() || !validNewPassword(body.password) || body.password !== body.confirm_password) return route.fulfill({ status: 400, body: "账户信息无效" });
         Object.assign(state.account, { exists: true, unlocked: true, username: body.username.trim(), avatar: body.avatar || "" });
         state.accountPassword = body.password;
       } else if (action === "unlock") {
@@ -151,7 +143,7 @@ export async function createWorkbench({
         Object.assign(state.account, { username: body.username.trim(), avatar: body.avatar });
       } else if (action === "password") {
         if (body.old_password !== state.accountPassword) return route.fulfill({ status: 400, body: "密码不正确" });
-        if (!validNewPassword(body.password, state.account.macos_password_shared) || body.password !== body.confirm_password) return route.fulfill({ status: 400, body: "新密码无效" });
+        if (!validNewPassword(body.password) || body.password !== body.confirm_password) return route.fulfill({ status: 400, body: "新密码无效" });
         state.accountPassword = body.password;
       } else if (action === "lock") { state.account.unlocked = false; state.account.require_authentication = true; }
       else if (action === "suspend") state.account.unlocked = false;
@@ -179,24 +171,6 @@ export async function createWorkbench({
     if (path === "/favorites") {
       if (favoritesRequest) return route.fulfill(await favoritesRequest(request));
       return route.fulfill({ json: { items: [], folders: [] } });
-    }
-    if (path === "/host/git") {
-      if (request.method() === "POST") {
-        if (!body?.confirm)
-          return route.fulfill({ status: 400, body: "请先确认启用保护" });
-        if (state.failHostGit)
-          return route.fulfill({
-            status: 500, contentType: "text/plain; charset=utf-8",
-            body: "未能保存 Git 安全设置，请检查写入权限后重试。",
-          });
-        state.hostGit = {
-          state: "ok",
-          ready: true,
-          can_enable: false,
-          message: "本机 Git 安全保护已启用。",
-        };
-      }
-      return route.fulfill({ json: state.hostGit });
     }
     if (path === "/appearance/codex")
       return route.fulfill({ json: state.codexAppearance });
@@ -245,9 +219,26 @@ export async function createWorkbench({
     else if (path === "/projects/remove") {
       if (!body.workspace) return route.fulfill({ status: 400, body: "请选择已添加的项目" });
       if (state.failRemove || state.terminals.some(terminal => terminal.workspace === body.workspace && !terminal.closed) || state.tabs.some(tab => tab.kind === "editor" && tab.workspace === body.workspace)) return route.fulfill({ status: 409, contentType: "text/plain; charset=utf-8", body: "请先关闭此项目的终端和编辑器，再移除项目" });
-      state.status.projects = state.status.projects.filter(path => path !== body.workspace);
+      const members = state.status.project_groups?.find(group => group.workspace === body.workspace)?.folders || [body.workspace];
+      state.status.projects = state.status.projects.filter(path => !members.includes(path));
+      if (state.status.project_groups) state.status.project_groups = state.status.project_groups.filter(group => !members.includes(group.workspace));
       if (state.settings.workspace === body.workspace) state.settings.workspace = state.status.projects[0] || "";
       result = { workspace: state.settings.workspace };
+    }
+    else if (path === "/projects/save") {
+      if (state.failJob) return route.fulfill({ status: 400, contentType: "text/plain; charset=utf-8", body: "项目文件夹连接失败，原项目保持不变" });
+      if (!body.name?.trim() || !body.folders?.length) return route.fulfill({status:400, body:"请填写项目名称并添加文件夹"});
+      const workspace = body.workspace || body.folders[0];
+      if (body.workspace && !body.folders.includes(body.workspace)) return route.fulfill({status:400, body:"请保留默认文件夹"});
+      const groups = state.status.project_groups || state.status.projects.map(path => ({workspace:path, name:path.split("/").at(-1), folders:[path]}));
+      const previous = groups.find(group => group.workspace === workspace);
+      if (previous?.folders.some(path => !body.folders.includes(path)) && (state.terminals.some(t => previous.folders.includes(t.workspace) && !t.closed) || state.tabs.some(t => t.kind === "editor" && previous.folders.includes(t.workspace)))) return route.fulfill({status:409, body:"请先关闭此项目的终端和编辑器"});
+      const folders = [...new Set(body.folders)];
+      state.status.project_groups = [...groups.filter(group => group.workspace !== workspace && !folders.includes(group.workspace)), {workspace, name:body.name.trim(), folders}];
+      const removed = (previous?.folders || []).filter(path => !folders.includes(path));
+      state.status.projects = [...new Set([...state.status.projects.filter(path => !removed.includes(path)), ...folders])];
+      if (removed.includes(state.settings.workspace)) state.settings.workspace = workspace;
+      result = {workspace, name:body.name.trim(), folders};
     }
     else if (path === "/projects/open") {
       if (state.failJob) return route.fulfill({ status: 400, contentType: "text/plain; charset=utf-8", body: "项目文件夹连接失败，原项目保持不变" });
@@ -309,7 +300,7 @@ export async function createWorkbench({
       state.split = body.left ? { left: body.left, right: body.right, fraction: 0.5 } : null;
       result = { split: state.split };
     }
-    else if (path === "/browser/events")
+    else if (path === "/browser/events" || path === "/notifications/events")
       return route.fulfill({
         contentType: "text/event-stream",
         body: ": fixture\n\n",
@@ -327,6 +318,21 @@ export async function createWorkbench({
       tab.url = "cage://settings#" + (body?.mode || "general"); state.active = tab.id; result = tab;
     }
     else if (path === "/browser/extensions") result = { items: [] };
+    else if (path === "/browser/history") {
+      state.history ||= [];
+      const mode = body?.mode || "list";
+      if (mode === "delete") {
+        state.history = state.history.filter(item => item.url !== body.url);
+        result = { ok: true };
+      } else if (mode === "clear") {
+        state.history = [];
+        result = { ok: true };
+      } else {
+        const needle = String(body?.query || "").trim().toLowerCase();
+        const items = state.history.filter(item => !needle || `${item.title || ""} ${item.url || ""}`.toLowerCase().includes(needle));
+        result = { items: items.slice(0, body?.limit || 100) };
+      }
+    }
     else if (path === "/vnc-credentials") result = { password: "fixture-only" };
     else if (path === "/terminals" && request.method() === "GET")
       result = state.terminals;
@@ -399,7 +405,16 @@ export async function createWorkbench({
   });
   if (beforeNavigate) await beforeNavigate(page, state);
   await page.goto(url || process.env.CAGE_UI_URL || "http://127.0.0.1:5198");
-  if (waitForReady && !startupFailure && !state.status.vm_running && clientContext.mode !== "none") await page.getByRole("heading", { name: state.initialization.required ? state.initialization.started ? "安装并检查客机环境" : "设置工作环境" : "开始使用 Cage" }).waitFor();
+  if (waitForReady && !startupFailure && !state.status.vm_running && clientContext.mode !== "none") {
+    if (state.initialization.required) {
+      await page.getByRole("heading", { name: state.initialization.started ? "安装并检查客机环境" : "为 Cage 准备独立环境" }).waitFor();
+    } else {
+      await page.getByRole("button", { name: "启动 Cage 环境", exact: true }).waitFor();
+    }
+  }
+  if (waitForReady && !startupFailure && clientContext.mode !== "none") {
+    await page.waitForFunction(() => getComputedStyle(document.body).marginTop === "0px");
+  }
   return { browser, context, page, state, errors };
 }
 

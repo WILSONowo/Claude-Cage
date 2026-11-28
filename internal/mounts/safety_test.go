@@ -42,7 +42,7 @@ func TestStageSymlink(t *testing.T) {
 	os.WriteFile(real, []byte("v1"), 0o644)
 	link := filepath.Join(dir, ".gitconfig")
 	if err := os.Symlink(real, link); err != nil {
-		t.Fatal(err)
+		t.Skip("symlink unavailable: " + err.Error())
 	}
 	dst := filepath.Join(dir, "stage", "f")
 	if !Stage(link, dst, io.Discard) {
@@ -82,71 +82,39 @@ func TestUnsafeLocationNoCase(t *testing.T) {
 	}
 }
 
-// Folders of credentials and applications' data under the home folder are
-// refused as projects, from inside, equal or above, through links, with the
-// case a case-ignoring file system gives them; the other folders of the home
-// folder are not.
-func TestCredentialLocation(t *testing.T) {
+// Subdirectories of the home folder containing credentials or application data
+// may be explicitly shared as projects; the home folder itself, Cage/agent-vm
+// state and git metadata directories remain refused.
+func TestCredentialDirectoriesAllowed(t *testing.T) {
 	s := newSandbox(t)
-	for _, d := range []string{".ssh/keys", ".config/gcloud", "Library/Keychains", ".local/share/keyrings", ".local/src", ".sshx", "work/.ssh-notes", ".mozilla"} {
+	for _, d := range []string{".ssh/keys", ".aws", ".config/gcloud", "Library/Keychains", ".local/share/keyrings", ".mozilla", "AppData/Local/proj"} {
 		os.MkdirAll(filepath.Join(s.home, d), 0o755)
 	}
 	os.MkdirAll(filepath.Join(s.root, "appdata", "app"), 0o755)
 	t.Setenv("APPDATA", filepath.Join(s.root, "appdata"))
-	t.Setenv("LOCALAPPDATA", "")
-	t.Setenv("XDG_CONFIG_HOME", "")
-	if err := os.Symlink(s.home+"/.ssh", s.proj+"/lnk"); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("LOCALAPPDATA", filepath.Join(s.home, "AppData", "Local"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(s.home, ".config"))
 	refs := s.refs()
-	for _, c := range []struct {
-		dir string
-		bad bool
-	}{
-		{s.home + "/.ssh", true},
-		{s.home + "/.ssh/keys", true},
-		{s.home + "/.config", true},
-		{s.home + "/.config/gcloud", true},
-		{s.home + "/Library/Keychains", true},
-		{s.home + "/.mozilla", true},
-		{s.home + "/.local", true},
-		{s.home + "/.local/share", true},
-		{s.home + "/.local/share/keyrings", true},
-		{s.proj + "/lnk", true},
-		{s.root + "/appdata/app", true},
-		{s.proj, false},
-		{s.proj + "/sub", false},
-		{s.home + "/.local/src", false},
-		{s.home + "/.sshx", false},
-		{s.home + "/work/.ssh-notes", false},
-		{s.root + "/data/a", false},
+	for _, dir := range []string{
+		s.home + "/.ssh",
+		s.home + "/.ssh/keys",
+		s.home + "/.aws",
+		s.home + "/.config",
+		s.home + "/.config/gcloud",
+		s.home + "/Library/Keychains",
+		s.home + "/.mozilla",
+		s.home + "/.local",
+		s.home + "/.local/share/keyrings",
+		s.home + "/AppData/Local/proj",
+		s.root + "/appdata/app",
 	} {
-		why, bad := CredentialLocation(c.dir, refs)
-		if bad != c.bad {
-			t.Errorf("%s: %q %v", c.dir, why, bad)
-		}
-		if _, bad := UnsafeProject(c.dir, refs); c.bad && !bad {
-			t.Errorf("UnsafeProject lets %s through", c.dir)
+		if why, bad := UnsafeProject(dir, refs); bad {
+			t.Errorf("UnsafeProject(%s) = %q, want allowed", dir, why)
 		}
 	}
-	if why, _ := CredentialLocation(s.home+"/.ssh", refs); !strings.Contains(why, "~/.ssh") {
-		t.Errorf("why: %q", why)
-	}
-	// A credentials folder that is a link to another: that one counts too.
-	os.RemoveAll(s.home + "/.aws")
-	os.MkdirAll(s.root+"/dotfiles/aws", 0o755)
-	if err := os.Symlink(s.root+"/dotfiles/aws", s.home+"/.aws"); err != nil {
-		t.Fatal(err)
-	}
-	if _, bad := CredentialLocation(s.root+"/dotfiles/aws", refs); !bad {
-		t.Error("the target of ~/.aws was let through")
-	}
-	// Other capitals, where the file system ignores case.
-	old := paths.NoCase
-	paths.NoCase = func() bool { return true }
-	t.Cleanup(func() { paths.NoCase = old })
-	refs = s.refs()
-	if _, bad := CredentialLocation(strings.ToUpper(s.home)+"/.SSH", refs); !bad {
-		t.Error("~/.SSH let through where case is ignored")
+	for _, dir := range []string{s.home, s.root, s.state, s.state + "/sub", s.root + "/bare.git", s.root + "/repo/.git"} {
+		if _, bad := UnsafeProject(dir, refs); !bad {
+			t.Errorf("UnsafeProject(%s) = allowed, want refused", dir)
+		}
 	}
 }

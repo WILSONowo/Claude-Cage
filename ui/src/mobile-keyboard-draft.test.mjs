@@ -15,7 +15,7 @@ function component(state, send, busy = false) {
   const Keyboard = runInNewContext(code + "; RemoteKeyboard;", {
     React:{createElement:(type, props, ...children) => ({type, props:props || {}, children})},
     useState:() => [state.text, next => {state.text = typeof next === "function" ? next(state.text) : next;}],
-    TextEncoder, Tool:()=>{}, Check:()=>{}, Delete:()=>{}, CornerDownLeft:()=>{}, X:()=>{},
+    TextEncoder, mobileText: text => text, Tool:()=>{}, Check:()=>{}, Delete:()=>{}, CornerDownLeft:()=>{}, X:()=>{},
   });
   return Keyboard({frame:{focus:"input", password:false}, busy, send, onClose:()=>{}});
 }

@@ -12,18 +12,25 @@ import (
 	"time"
 
 	"github.com/sylvinus/agent-vm/internal/containerenv"
+	"github.com/sylvinus/agent-vm/internal/diagnostics"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
 	"github.com/sylvinus/agent-vm/internal/remotehost"
 )
 
 type desktopLocal struct {
 	config, profile, executable string
+	adoptIdleStandalone         bool
 	mu                          sync.Mutex
 	ownedLaunch                 string
 }
 
 func NewDesktopLocalController(configPath, fullExecutable string) DesktopLocalController {
-	return &desktopLocal{config: configPath, profile: filepath.Dir(configPath), executable: fullExecutable}
+	return &desktopLocal{
+		config:              configPath,
+		profile:             filepath.Dir(configPath),
+		executable:          fullExecutable,
+		adoptIdleStandalone: os.Getenv("CAGE_DESKTOP_OWNER_PID") != "",
+	}
 }
 
 func (d *desktopLocal) available() bool {
@@ -31,10 +38,24 @@ func (d *desktopLocal) available() bool {
 	return filepath.IsAbs(d.executable) && err == nil && info.Mode().IsRegular() && (runtime.GOOS == "windows" || info.Mode()&0111 != 0)
 }
 
+const desktopLocalOperationBusy = "本机正在执行操作，请稍后重试"
+
 func (c *controllerClient) localControl(ctx context.Context, action string, input desktopLocalRequest) (desktopLocalReply, error) {
 	var reply desktopLocalReply
 	input.Token = c.record.Token
-	status, err := c.callContext(ctx, http.MethodPost, "/api/desktop-local/"+action, input, &reply)
+	path := "/api/desktop-local/" + action
+	deadline := time.Now().Add(3 * time.Second)
+	status, reason, err := c.callReason(ctx, http.MethodPost, path, input, &reply)
+	// A routine monitor briefly holds the operation lock. The identical
+	// release request still checks controller identity, job and VM state.
+	for action == "release" && err == nil && status == http.StatusConflict && reason == desktopLocalOperationBusy && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return reply, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+		status, reason, err = c.callReason(ctx, http.MethodPost, path, input, &reply)
+	}
 	if err != nil {
 		return reply, err
 	}
@@ -110,6 +131,30 @@ func (d *desktopLocal) Status(ctx context.Context) (DesktopLocalStatus, error) {
 	return view.DesktopLocalStatus, nil
 }
 
+// Attach opens a view of the observed controller. A window-only launch must
+// never bootstrap or replace a workload if it vanishes during the handshake.
+func (d *desktopLocal) Attach(ctx context.Context, controllerID string) (*remotehost.Session, error) {
+	c, err := connectController(d.profile)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	want, err := currentController()
+	if err != nil || !want.matches(c.launch.Controller) || !sameControllerConfig(c.launch.ConfigPath, d.config) || c.launch.ClientOnly || c.launch.DesktopGateway {
+		return nil, errors.New("本机后台身份已变化，请重新选择")
+	}
+	bootstrap, cancel := context.WithTimeout(ctx, localBootstrapTimeout)
+	defer cancel()
+	view, err := c.localControl(bootstrap, "status", desktopLocalRequest{})
+	if err != nil {
+		return nil, err
+	}
+	if !view.Known || controllerID == "" || view.ControllerID != controllerID {
+		return nil, errors.New("本机后台已变化，请重新选择")
+	}
+	return d.localSession(ctx, bootstrap, c, view)
+}
+
 func (d *desktopLocal) Connect(ctx context.Context) (_ *remotehost.Session, returned error) {
 	st, err := d.Status(ctx)
 	if err != nil {
@@ -153,20 +198,42 @@ func (d *desktopLocal) Connect(ctx context.Context) (_ *remotehost.Session, retu
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
+	if session := desktopSessionID(); session != "" && st.Known && st.ServiceRunning && !st.Busy && st.LiveTerminals == 0 {
+		if replaced, replaceErr := d.releaseStaleSession(ctx, st, session); replaceErr != nil {
+			diagnostics.Log("warn", "desktop-local", "could not restart controller from previous desktop session: "+replaceErr.Error())
+		} else if replaced {
+			st.ServiceRunning = false
+			st.ControllerID = ""
+		}
+	}
+	if d.adoptIdleStandalone && st.Known && st.ServiceRunning && !st.Busy && !st.Running && st.LiveTerminals == 0 {
+		if adopted, adoptErr := d.releaseIdleStandalone(ctx, st); adoptErr != nil {
+			diagnostics.Log("warn", "desktop-local", "could not restart idle non-desktop controller under desktop app: "+adoptErr.Error())
+		} else if adopted {
+			st.ServiceRunning = false
+			st.ControllerID = ""
+		}
+	}
+	bootstrap, cancel := context.WithTimeout(ctx, localBootstrapTimeout)
+	defer cancel()
 	var launchID string
 	if !st.ServiceRunning {
 		launchID = randomToken()
-		if err = startControllerExecutable(d.config, d.executable, "CAGE_DESKTOP_START_ID="+launchID); err != nil {
+		c, started, err := startControllerExecutable(bootstrap, d.config, d.executable, "CAGE_DESKTOP_START_ID="+launchID)
+		if started {
+			defer func() {
+				if returned != nil {
+					d.releaseFailedLaunch(launchID)
+				}
+			}()
+		} else {
+			launchID = ""
+		}
+		if err != nil {
 			return nil, err
 		}
-		defer func() {
-			if returned != nil {
-				d.releaseFailedLaunch(launchID)
-			}
-		}()
+		c.close()
 	}
-	bootstrap, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
 	for {
 		c, err := openController(d.profile)
 		if err == nil {
@@ -235,6 +302,98 @@ func (d *desktopLocal) ReleaseOwnedIdle(ctx context.Context, expected DesktopLoc
 	return true, nil
 }
 
+// releaseStaleSession hands off a controller that survived an earlier desktop
+// login session (for example after a macOS WindowServer/logout restart). A
+// running guest VM is preserved so the replacement controller started inside
+// the active session can reattach with a valid system XPC/bootstrap namespace.
+func (d *desktopLocal) releaseStaleSession(ctx context.Context, expected DesktopLocalStatus, currentSession string) (bool, error) {
+	if currentSession == "" {
+		return false, nil
+	}
+	c, err := openController(d.profile)
+	if errors.Is(err, errControllerUnavailable) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer c.close()
+	view, err := c.localControl(ctx, "status", desktopLocalRequest{})
+	if err != nil {
+		return false, err
+	}
+	if view.SessionID == "" || view.SessionID == currentSession {
+		return false, nil
+	}
+	if !view.Known || view.Busy || view.LiveTerminals > 0 {
+		diagnostics.Log("warn", "desktop-local", "controller belongs to previous desktop session ("+view.SessionID+" != "+currentSession+") but has active work; keeping existing process")
+		return false, nil
+	}
+	if expected.ControllerID != "" && view.ControllerID != expected.ControllerID {
+		return false, nil
+	}
+	diagnostics.Log("info", "desktop-local", "restarting controller from previous desktop session ("+view.SessionID+" -> "+currentSession+")")
+	releaseCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	_, err = c.localControl(releaseCtx, "release", desktopLocalRequest{
+		ControllerID: view.ControllerID,
+		PreserveVM:   view.Running,
+		Running:      view.Running,
+		Terminals:    view.LiveTerminals,
+	})
+	if err != nil {
+		return false, err
+	}
+	if err = c.waitForExit(); err != nil {
+		return false, err
+	}
+	for processExists(c.record.PID) {
+		select {
+		case <-releaseCtx.Done():
+			return false, errors.New("本机控制进程仍未退出")
+		case <-time.After(75 * time.Millisecond):
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(d.profile, "control.json")); !os.IsNotExist(err) || !controllerLockFree(d.profile) {
+		return false, errors.New("本机控制服务状态已变化，请重新确认")
+	}
+	return true, nil
+}
+
+// releaseIdleStandalone releases an idle controller that was started outside
+// the desktop app (empty LaunchID, e.g. by CLI or an agent), so Connect can
+// start a fresh controller under the desktop app's process hierarchy (required
+// on macOS for host plugins to inherit Cage.app's TCC permissions). Active or
+// desktop-launched controllers are never disturbed.
+func (d *desktopLocal) releaseIdleStandalone(ctx context.Context, expected DesktopLocalStatus) (bool, error) {
+	c, err := openController(d.profile)
+	if errors.Is(err, errControllerUnavailable) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	view, err := c.localControl(ctx, "status", desktopLocalRequest{})
+	c.close()
+	if err != nil {
+		return false, err
+	}
+	if view.LaunchID != "" {
+		return false, nil
+	}
+	if !view.Known || view.Busy || view.Running || view.LiveTerminals > 0 {
+		return false, nil
+	}
+	if expected.ControllerID != "" && view.ControllerID != expected.ControllerID {
+		return false, nil
+	}
+	diagnostics.Log("info", "desktop-local", "restarting idle non-desktop controller under desktop app")
+	if err := d.Release(ctx, view.DesktopLocalStatus, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ReleaseUnused handles a prepared local view that the user never entered.
 // A previous controller, including an idle one, belongs to its original owner.
 func (d *desktopLocal) ReleaseUnused(ctx context.Context, session *remotehost.Session) error {
@@ -266,7 +425,7 @@ func (d *desktopLocal) ReleaseUnused(ctx context.Context, session *remotehost.Se
 // The process started for a cancelled handshake may publish its record after
 // cancellation. Only hand off a controller bearing this launcher's own nonce.
 func (d *desktopLocal) releaseFailedLaunch(id string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localBootstrapTimeout)
 	defer cancel()
 	for ctx.Err() == nil {
 		c, err := openController(d.profile)
@@ -324,6 +483,10 @@ func (d *desktopLocal) Release(ctx context.Context, expected DesktopLocalStatus,
 		return errors.New("本机控制服务已变化，请刷新后重试")
 	}
 	defer c.close()
+	return c.releaseLocal(ctx, expected, stop)
+}
+
+func (c *controllerClient) releaseLocal(ctx context.Context, expected DesktopLocalStatus, stop bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	request := desktopLocalRequest{ControllerID: expected.ControllerID, Stop: stop, Running: expected.Running, Terminals: expected.LiveTerminals}
@@ -374,10 +537,10 @@ func (d *desktopLocal) Release(ctx context.Context, expected DesktopLocalStatus,
 	}
 	// Unlike a cold selector probe, this explicit release may query an existing
 	// local container engine to verify that its workload actually stopped.
-	if _, err := os.Lstat(filepath.Join(d.profile, "control.json")); !os.IsNotExist(err) || !controllerLockFree(d.profile) {
+	if _, err := os.Lstat(filepath.Join(c.profile, "control.json")); !os.IsNotExist(err) || !controllerLockFree(c.profile) {
 		return errors.New("本机控制服务状态已变化，请重新确认")
 	}
-	if running, err := controllerVMState(d.profile); err != nil || running || managedproxy.ConfirmStopped(ctx, d.profile) != nil {
+	if running, err := controllerVMState(c.profile); err != nil || running || managedproxy.ConfirmStopped(ctx, c.profile) != nil {
 		return errors.New("本机资源状态待确认")
 	}
 	return nil

@@ -431,9 +431,13 @@ func restoreMacOSDisk(disk string, install func(string) error) error {
 }
 
 // verifiedMacOSIPSW runs under the instance's restore lock. It checks the
-// actual private installer input, including media left after an interruption.
+// actual private installer input, including media left after an interruption,
+// and returns its physical pathname for Virtualization.framework.
 func verifiedMacOSIPSW(ctx context.Context, inst *limatype.Instance) (string, error) {
-	ipsw, err := macOSIPSWPath(inst.Dir)
+	if err := ensureIPSW(inst.Dir); err != nil {
+		return "", err
+	}
+	ipsw, err := restoreImagePath(inst.Dir)
 	if err != nil {
 		return "", err
 	}

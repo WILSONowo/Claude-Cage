@@ -24,9 +24,9 @@ func TestLinuxBaseProvisioningWait(t *testing.T) {
 		elapsed             time.Duration
 		cause               string
 	}{
-		{"growing downloads hit hard limit", func(n int64) (int64, bool) { return n, true }, false, false, time.Hour, "初始化超过"},
-		{"unchanged files stop", func(n int64) (int64, bool) { return 512, true }, false, false, 10 * time.Minute, "没有观察到"},
-		{"unreachable guest stops", func(n int64) (int64, bool) { return 0, false }, false, false, 10 * time.Minute, "没有观察到"},
+		{"growing downloads hit hard limit", func(n int64) (int64, bool) { return n, true }, false, false, time.Hour, "启动超过"},
+		{"unchanged files stop", func(n int64) (int64, bool) { return 512, true }, false, false, 10 * time.Minute, "no hostagent progress"},
+		{"unreachable guest stops", func(n int64) (int64, bool) { return 0, false }, false, false, 10 * time.Minute, "no hostagent progress"},
 		{"ordinary boot keeps its deadline", nil, true, false, 10 * time.Minute, ""},
 		{"parent cancels while probe is running", nil, false, true, 30 * time.Second, ""},
 	} {
@@ -36,7 +36,7 @@ func TestLinuxBaseProvisioningWait(t *testing.T) {
 				defer cancel()
 				var polls int64
 				if !tc.ordinary {
-					policy := baseProvisioningWatch{30 * time.Second, time.Hour, func(ctx context.Context, _ *limatype.Instance) (int64, bool) {
+					policy := baseProvisioningWatch{30 * time.Second, func(ctx context.Context, _ *limatype.Instance) (int64, bool) {
 						polls++
 						if tc.cancelled {
 							cancel()
@@ -45,11 +45,12 @@ func TestLinuxBaseProvisioningWait(t *testing.T) {
 						}
 						return tc.sample(polls)
 					}}
+					parent = WithWatchHostAgentIdleTimeout(WithWatchHostAgentTimeout(parent, time.Hour), 10*time.Minute)
 					parent = context.WithValue(parent, baseProvisioningKey{}, policy)
 				}
 				linux := limatype.LINUX
 				start := time.Now()
-				ctx, stop := hostAgentWatchContext(parent, &limatype.Instance{Config: &limatype.LimaYAML{OS: &linux}}, nil)
+				ctx, _, _, stop := hostAgentWatchContext(parent, &limatype.Instance{Config: &limatype.LimaYAML{OS: &linux}})
 				defer stop()
 				<-ctx.Done()
 				if elapsed := time.Since(start); elapsed != tc.elapsed {
@@ -101,17 +102,17 @@ func TestLinuxBaseProvisioningBootEvents(t *testing.T) {
 func TestCloudInitOutputExtendsIdleWithoutAPTActivity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		linux := limatype.LINUX
-		policy := baseProvisioningWatch{time.Minute, time.Hour, func(context.Context, *limatype.Instance) (int64, bool) { return 0, false }}
+		policy := baseProvisioningWatch{time.Minute, func(context.Context, *limatype.Instance) (int64, bool) { return 0, false }}
 		parent := context.WithValue(t.Context(), baseProvisioningKey{}, policy)
-		progress := make(chan struct{}, 1)
-		ctx, stop := hostAgentWatchContext(parent, &limatype.Instance{Config: &limatype.LimaYAML{OS: &linux}}, progress)
+		parent = WithWatchHostAgentIdleTimeout(WithWatchHostAgentTimeout(parent, time.Hour), 10*time.Minute)
+		ctx, touch, _, stop := hostAgentWatchContext(parent, &limatype.Instance{Config: &limatype.LimaYAML{OS: &linux}})
 		defer stop()
 		for i := 0; i < 3; i++ {
 			time.Sleep(8 * time.Minute)
 			if ctx.Err() != nil {
 				t.Fatalf("active cloud-init timed out: %v", context.Cause(ctx))
 			}
-			progress <- struct{}{}
+			touch(true)
 			synctest.Wait()
 		}
 		idleAt := time.Now()

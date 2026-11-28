@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"os/exec"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/sylvinus/agent-vm/internal/diagnostics"
 )
 
 const terminalLimit = 12
@@ -26,23 +28,29 @@ var (
 )
 
 type terminalRequest struct {
-	Workspace       string `json:"workspace"`
-	Kind            string `json:"kind"`
-	ClaudeAccountID string `json:"claude_account_id"`
+	BackgroundLogin bool    `json:"background_login,omitempty"`
+	LoginProxyNode  *string `json:"login_proxy_node,omitempty"`
+	Workspace       string  `json:"workspace"`
+	Kind            string  `json:"kind"`
+	ClaudeAccountID string  `json:"claude_account_id"`
+	AutoHandoff     *bool   `json:"auto_handoff,omitempty"`
+	loginDraft      *claudeSelection
+	afterLogin      *terminalSession
 	sharedID        string
 	requestContext  context.Context
+	hostInput       bool
 }
 
 // terminalManager owns host PTYs; subscriptions only borrow their output. The
 // manager serializes process creation with closure so no process can be
 // published after shutdown has collected the sessions it needs to close.
 type terminalManager struct {
-	exits    atomic.Uint64
 	mu       sync.Mutex
 	sessions map[string]*terminalSession
 	sequence int
 	closed   bool
 	workers  sync.WaitGroup
+	exits    atomic.Uint64 // finished sessions, for cached session lists
 }
 
 func (m *terminalManager) startSession(cmd *exec.Cmd, workspace, kind string, selection claudeSelection, finished func()) (*terminalSession, error) {
@@ -50,6 +58,11 @@ func (m *terminalManager) startSession(cmd *exec.Cmd, workspace, kind string, se
 }
 
 func (m *terminalManager) startSessionWithPTY(cmd *exec.Cmd, workspace, kind string, selection claudeSelection, finished func(), start func() (terminalPTY, error)) (*terminalSession, error) {
+	return m.startReplacing(terminalRequest{}, cmd, workspace, kind, selection, finished, start)
+}
+
+func (m *terminalManager) startReplacing(input terminalRequest, cmd *exec.Cmd, workspace, kind string, selection claudeSelection, finished func(), start func() (terminalPTY, error)) (*terminalSession, error) {
+	previous, background := input.afterLogin, input.BackgroundLogin
 	var evicted []*terminalSession
 	m.mu.Lock()
 	defer func() {
@@ -58,7 +71,7 @@ func (m *terminalManager) startSessionWithPTY(cmd *exec.Cmd, workspace, kind str
 			session.close()
 		}
 	}()
-	if err := m.admissionErrorLocked(); err != nil {
+	if err := m.admissionErrorLocked(previous); err != nil {
 		return nil, err
 	}
 	file, err := start()
@@ -73,9 +86,14 @@ func (m *terminalManager) startSessionWithPTY(cmd *exec.Cmd, workspace, kind str
 		title = "Claude 账号登录"
 	}
 	session := newTerminalSession(file)
+	session.hostInput = input.hostInput
 	session.creationOrder = m.sequence
+	session.backgroundLogin = background
 	session.id, session.title, session.workspace, session.cmd = randomToken()[:16], title, workspace, cmd
-	session.kind, session.claudeAccountID = kind, selection.ID
+	if previous != nil {
+		session.id = previous.id
+	}
+	session.kind, session.claudeAccountID, session.physicalProfile = kind, selection.ID, selection.GuestID
 	if kind == "claude-login" {
 		session.loginGuestID = selection.GuestID
 	}
@@ -87,7 +105,9 @@ func (m *terminalManager) startSessionWithPTY(cmd *exec.Cmd, workspace, kind str
 	if m.sessions == nil {
 		m.sessions = make(map[string]*terminalSession)
 	}
-	evicted = m.evictEndedLocked()
+	if previous == nil {
+		evicted = m.evictEndedLocked()
+	}
 	m.sessions[session.id] = session
 	m.workers.Add(1)
 	go func() {
@@ -97,13 +117,26 @@ func (m *terminalManager) startSessionWithPTY(cmd *exec.Cmd, workspace, kind str
 		if finished != nil {
 			finished()
 		}
+		if background {
+			m.mu.Lock()
+			if m.sessions[session.id] == session {
+				delete(m.sessions, session.id)
+			}
+			m.mu.Unlock()
+		}
 	}()
 	return session, nil
 }
 
-func (m *terminalManager) admissionErrorLocked() error {
+func (m *terminalManager) admissionErrorLocked(previous *terminalSession) error {
 	if m.closed {
 		return errTerminalsClosed
+	}
+	if previous != nil {
+		if m.sessions[previous.id] != previous || !previous.replaceable() {
+			return errors.New("登录终端已关闭")
+		}
+		return nil
 	}
 	live := 0
 	for _, session := range m.sessions {
@@ -132,6 +165,9 @@ func (m *terminalManager) evictEndedLocked() []*terminalSession {
 	})
 	evicted := ended[:min(len(ended), len(m.sessions)-terminalLimit+1)]
 	for _, session := range evicted {
+		session.mu.Lock()
+		session.dismissed = true
+		session.mu.Unlock()
 		delete(m.sessions, session.id)
 	}
 	return evicted
@@ -140,7 +176,7 @@ func (m *terminalManager) evictEndedLocked() []*terminalSession {
 func (m *terminalManager) canStart() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.admissionErrorLocked()
+	return m.admissionErrorLocked(nil)
 }
 
 func (m *terminalManager) snapshot() []map[string]any {
@@ -201,10 +237,14 @@ func (m *terminalManager) managedConnections() []string {
 // Reattaching a repeated login request must not create a second OAuth flow.
 // A profile can serve many normal terminals or a single exclusive login.
 func (m *terminalManager) existingClaudeLogin(id string, login bool) (*terminalSession, error) {
+	return m.existingProfileLogin(claudeSelection{ID: id}, login)
+}
+func (m *terminalManager) existingProfileLogin(selection claudeSelection, login bool) (*terminalSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, session := range m.sessions {
-		if session.claudeAccountID != id {
+		sameAccount := session.accountID() == selection.ID
+		if !sameAccount && (selection.GuestID == "" || selection.GuestID != session.physicalProfile) {
 			continue
 		}
 		select {
@@ -212,7 +252,7 @@ func (m *terminalManager) existingClaudeLogin(id string, login bool) (*terminalS
 			continue
 		default:
 		}
-		if session.kind == "claude-login" && login {
+		if sameAccount && session.kind == "claude-login" && login {
 			return session, nil
 		}
 		if login || session.kind == "claude-login" {
@@ -225,6 +265,11 @@ func (m *terminalManager) existingClaudeLogin(id string, login bool) (*terminalS
 func (m *terminalManager) remove(id string) {
 	m.mu.Lock()
 	session := m.sessions[id]
+	if session != nil {
+		session.mu.Lock()
+		session.dismissed = true
+		session.mu.Unlock()
+	}
 	m.mu.Unlock()
 	if session != nil {
 		// Keep its Claude account reserved until the old PTY has exited.
@@ -264,13 +309,44 @@ func (s *Server) createTerminal(input terminalRequest) (*terminalSession, error)
 		return nil, errTerminalBusy
 	}
 	defer s.op.Unlock()
+	if input.BackgroundLogin && input.Kind != "claude-login" {
+		return nil, errors.New("后台授权只能用于 Claude 登录")
+	}
+	if input.AutoHandoff != nil && input.Kind != "claude" {
+		return nil, errors.New("只有 Claude Code 会话可选择自动接续")
+	}
+	if input.Kind == "claude" && input.sharedID == "" {
+		s.mu.Lock()
+		launcher := claudeTerminalCommand(s.preferences)
+		s.mu.Unlock()
+		explicit := input.ClaudeAccountID != "" && input.ClaudeAccountID != "auto"
+		if launcher != "claude" && (explicit || input.AutoHandoff != nil) {
+			return nil, errors.New("手选账号与自动接续需要使用官方 claude 启动命令")
+		}
+		if explicit && input.AutoHandoff == nil {
+			disabled := false
+			input.AutoHandoff = &disabled
+		}
+		if input.ClaudeAccountID == "login" {
+			return s.startCodeLogin(input, "")
+		}
+		if validClaudeID(input.ClaudeAccountID) {
+			a, err := s.accountForRoute(input.ClaudeAccountID)
+			if err != nil {
+				return nil, err
+			}
+			if a.Status != "ready" || a.CodeUnlinked {
+				return s.startCodeLogin(input, a.ID)
+			}
+		}
+	}
 	return s.createTerminalLocked(input)
 }
 
 // Caller holds the environment operation lock through PTY publication.
 func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, error) {
-	if s.windowsGuest != nil {
-		return s.createWindowsTerminal(input)
+	if input.LoginProxyNode != nil && (input.Kind != "claude-login" || input.ClaudeAccountID != "" || *input.LoginProxyNode != "" && !s.accountDesktopsSupported()) {
+		return nil, errors.New("仅可为新增的 Linux 账号选择代理节点")
 	}
 	var sharedRecord *mobileRecord
 	if input.sharedID != "" {
@@ -307,23 +383,12 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	if sharedRecord != nil && (!sharedCLILauncher(command) || sharedRecord.Launcher != "" && sharedRecord.Launcher != command) {
 		return nil, errors.New("主机启动命令与原会话不一致，请恢复原配置后重试")
 	}
-	if s.macosGuest != nil {
-		if input.Kind == "claude" && !sharedCLILauncher(command) {
-			return nil, errors.New("macOS 客机支持 claude 或 ccs 配置名启动命令")
-		}
-		s.mu.Lock()
-		ready := s.ready
-		s.mu.Unlock()
-		if !ready {
-			return nil, errTerminalNotReady
-		}
-	}
 	if !s.vmRunning() || s.busy() {
 		return nil, errTerminalNotReady
 	}
 	// Reject a full manager before opening project shares. start checks again
 	// atomically with process publication because shutdown can race this work.
-	if input.Kind != "claude-login" {
+	if input.Kind != "claude-login" && input.afterLogin == nil {
 		if err := s.terminals.canStart(); err != nil {
 			return nil, err
 		}
@@ -338,29 +403,34 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	// Login works even when the last project is disconnected or has moved.
 	// It always runs from the guest home, without loading project settings.
 	workspace := s.workspace()
+	if input.loginDraft != nil {
+		workspace = input.Workspace
+	}
 	var err error
 	if input.Kind != "claude-login" {
-		if s.macOSLegacyWorkspace(sharedRecord) != "" {
-			workspace, err = s.projectWorkspace(sharedRecord.Workspace)
-		} else {
-			workspace, err = s.connectProject(input.Workspace, false)
-		}
+		workspace, err = s.connectProject(input.Workspace, false)
 		if err != nil {
 			return nil, err
 		}
 	}
-	script := terminalScript(s.cliWorkspace(workspace), input.Kind, command)
-	if s.macosGuest != nil {
-		script = `cd -- "$HOME" && exec env TERM=xterm-256color COLORTERM=truecolor /bin/zsh -l`
-		if input.Kind != "claude-login" {
-			script = "exec /usr/local/libexec/cage-macos-terminal " + shellescape.Quote(macOSProjectPath(s.macosGuest.User, workspace))
+	launchCommand := command
+	if input.Kind == "claude" && !sharedCLILauncher(command) {
+		directories, err := s.projectAdditionalDirectories(workspace)
+		if err != nil {
+			return nil, err
+		}
+		for _, directory := range directories {
+			launchCommand += " --add-dir " + shellescape.Quote(directory)
 		}
 	}
+	script := terminalScript(guestPath(workspace), input.Kind, launchCommand)
 	var selection claudeSelection
 	var finished func()
 	if managed {
 		login := input.Kind == "claude-login"
-		if sharedRecord != nil && sharedRecord.Terminal {
+		if input.loginDraft != nil {
+			selection = *input.loginDraft
+		} else if sharedRecord != nil && sharedRecord.Terminal {
 			selection = sharedRecord.Account
 		} else {
 			selection, err = s.selectTerminalClaudeAccount(command, input.ClaudeAccountID, login, workspace)
@@ -368,43 +438,60 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		if err != nil {
 			return nil, err
 		}
-		if selection.ID != "" {
+		if err := s.checkCLIAccountUse(selection, login); err != nil {
+			return nil, err
+		}
+		if input.LoginProxyNode != nil {
+			if err = s.setLoginDraftNode(selection.ID, *input.LoginProxyNode); err != nil {
+				return nil, err
+			}
+		}
+		if selection.ID != "" || input.loginDraft != nil {
 			if componentUpdate {
 				return nil, errGuestUpdateRequired
 			}
-			if !validClaudeID(selection.ID) || !validClaudeGuestID(selection.GuestID) || (login && selection.GuestID == "default") {
+			if (input.loginDraft == nil && !validClaudeID(selection.ID)) || !validClaudeGuestID(selection.GuestID) || (login && selection.GuestID == "default") {
 				return nil, errors.New("Claude 账号 ID 无效")
 			}
-			if login && s.mobileCLI.activeAccounts()[selection.ID] > 0 {
-				return nil, errors.New("请先结束该账号正在执行的移动 CLI 轮次，再重新登录")
+			if login && selection.ID != "" && s.activeAccountRuns()[selection.ID] > 0 {
+				return nil, errors.New("请先结束该账号正在执行的 CLI 任务，再重新登录")
 			}
-			if existing, conflict := s.terminals.existingClaudeLogin(selection.ID, login); existing != nil || conflict != nil {
-				return existing, conflict
+			if selection.ID != "" {
+				if existing, conflict := s.terminals.existingProfileLogin(selection, login); existing != nil || conflict != nil {
+					if existing != nil && input.loginDraft != nil {
+						return nil, errors.New("请先完成此账号正在进行的登录")
+					}
+					return existing, conflict
+				}
 			}
 			if !login && selection.Subject == "" {
 				return nil, errors.New("Claude 账号状态已变化，请重试")
 			}
-			script = managedClaudeTerminalScript(s.cliWorkspace(workspace), command, selection.GuestID, selection.Subject, login)
+			script = managedClaudeTerminalScript(guestPath(workspace), launchCommand, selection.GuestID, selection.Subject, login)
 			if login {
-				if s.macosGuest != nil {
-					ctx, cancel := context.WithTimeout(s.lifetimeContext(), 20*time.Second)
-					_, browserErr := s.guestAPI(ctx, "", "GET", "/health", nil)
-					cancel()
-					if browserErr != nil {
-						return nil, errors.New("客机登录浏览器尚未就绪，请恢复浏览器连接后重试")
+				if input.loginDraft == nil {
+					finished = func() {
+						ctx, cancel := context.WithTimeout(s.lifetimeContext(), 12*time.Second)
+						defer cancel()
+						_ = s.confirmClaudeLogin(ctx, selection.ID)
 					}
-				}
-				finished = func() {
-					ctx, cancel := context.WithTimeout(s.lifetimeContext(), 12*time.Second)
-					defer cancel()
-					_ = s.confirmClaudeLogin(ctx, selection.ID)
 				}
 			}
 		}
 	}
+	ordinaryShell := !managed && !componentUpdate
+	if ordinaryShell {
+		finished = s.refreshShellLoginWatch
+	}
 	var conversation *mobileRecord
 	if input.Kind == "claude" && sharedCLILauncher(command) {
-		script, conversation, err = s.prepareTerminalConversation(workspace, selection, input.sharedID)
+		script, conversation, err = s.prepareTerminalConversation(workspace, selection, input.sharedID, input.AutoHandoff)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if selection.ID != "" {
+		script, err = s.routeAccountCommand(s.lifetimeContext(), selection.ID, script)
 		if err != nil {
 			return nil, err
 		}
@@ -417,9 +504,12 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			return nil, errMobileLocked
 		}
 	}
-	session, err := s.terminals.startSession(cmd, workspace, input.Kind, selection, finished)
+	session, err := s.terminals.startReplacing(input, cmd, workspace, input.Kind, selection, finished, func() (terminalPTY, error) { return startTerminal(cmd, 100, 30) })
 	if input.requestContext != nil {
 		s.account.mu.Unlock()
+	}
+	if err == nil && ordinaryShell {
+		s.refreshShellLoginWatch()
 	}
 	if err == nil && conversation != nil {
 		session.mu.Lock()
@@ -460,9 +550,6 @@ func (s *Server) selectTerminalClaudeAccount(command, requested string, login bo
 }
 
 func (s *Server) readClaudeGuestSnapshot(ctx context.Context, id string) (claudeGuestSnapshot, error) {
-	if s.windowsGuest != nil {
-		return s.readWindowsClaudeAccount(ctx, "snapshot", id, "")
-	}
 	return s.readClaudeGuestReport(ctx, id, claudeSnapshotCommand(id))
 }
 
@@ -470,22 +557,141 @@ func (s *Server) readClaudeGuestUsage(ctx context.Context, id, subject string) (
 	if _, err := hex.DecodeString(subject); err != nil || len(subject) != 64 {
 		return claudeGuestSnapshot{}, errors.New("Claude 账号身份无效")
 	}
-	if s.windowsGuest != nil {
-		return s.readWindowsClaudeAccount(ctx, "usage", id, subject)
-	}
-	return s.readClaudeGuestReport(ctx, id, claudeGuestReportCommand(id, subject))
+	return s.readClaudeReportForSubject(ctx, id, subject, claudeGuestReportCommand(id, subject))
+}
+func (s *Server) readClaudeGuestReport(ctx context.Context, id, command string) (claudeGuestSnapshot, error) {
+	return s.readClaudeReportForSubject(ctx, id, "", command)
 }
 
-func (s *Server) readClaudeGuestReport(ctx context.Context, id, command string) (claudeGuestSnapshot, error) {
+func (s *Server) readClaudeReportForSubject(ctx context.Context, id, subject, command string) (claudeGuestSnapshot, error) {
 	var snapshot claudeGuestSnapshot
 	if !validClaudeGuestID(id) {
 		return snapshot, errors.New("Claude 账号 ID 无效")
 	}
-	data, err := s.guest(ctx, command)
-	if err != nil || json.Unmarshal(data, &snapshot) != nil {
-		return snapshot, errors.New("无法读取账号状态，请确认环境已启动并同步环境组件")
+	a, err := s.boundGuestAccount(id, subject)
+	if err != nil {
+		return snapshot, err
+	}
+	if a != nil {
+		if id == "default" && subject == "" {
+			// Discover the mutable default identity locally before sending traffic.
+			command = wrapOfflineAccountNamespace(command)
+		} else if command, err = s.routeSelected(ctx, *a, command); err != nil {
+			return snapshot, err
+		}
+	}
+	data, stderr, err := s.guestControlWithStderr(ctx, command)
+	if err != nil {
+		probeErr := classifyAccountProbeError(err, stderr)
+		diagnostics.Log("warn", "accounts", fmt.Sprintf("guest account report exec failed: exit=%d err=%v stderr=%q", probeErr.exitCode, err, sanitizeAccountNetworkStderr(stderr)))
+		return snapshot, probeErr
+	}
+	if decodeErr := json.Unmarshal(data, &snapshot); decodeErr != nil {
+		diagnostics.Log("warn", "accounts", fmt.Sprintf("guest account report decode failed: err=%v stderr=%q", decodeErr, sanitizeAccountNetworkStderr(stderr)))
+		return snapshot, &accountProbeError{
+			message:  "无法读取账号状态，请确认环境已启动并同步环境组件",
+			cause:    decodeErr,
+			exitCode: -1,
+		}
 	}
 	return snapshot, nil
+}
+
+func classifyAccountProbeError(err error, stderr string) *accountProbeError {
+	exitCode := -1
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		exitCode = exitErr.ExitCode()
+	}
+	exitSuffix := ""
+	if exitCode >= 0 {
+		exitSuffix = fmt.Sprintf("（退出码 %d）", exitCode)
+	}
+	lower := strings.ToLower(stderr)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(stderr, "读取 Claude 订阅状态超时"):
+		return &accountProbeError{
+			message:  "读取账号状态超时，请确认环境已启动并检查 Claude Code",
+			cause:    err,
+			exitCode: exitCode,
+		}
+	case isAccountProbeNamespacePermissionError(lower):
+		return &accountProbeError{
+			message:  "无法隔离读取账号状态：客机命名空间或 sudo 权限受限，请检查客机 unshare/user namespace 权限" + exitSuffix,
+			cause:    err,
+			exitCode: exitCode,
+		}
+	case strings.Contains(stderr, "未找到官方 Claude Code CLI") ||
+		strings.Contains(lower, "claude is not installed") ||
+		strings.Contains(lower, "claude: command not found"):
+		return &accountProbeError{
+			message:  "未找到官方 Claude Code CLI，请先在环境中安装后重试",
+			cause:    err,
+			exitCode: exitCode,
+		}
+	case strings.Contains(stderr, "无法读取 Claude 订阅状态"):
+		return &accountProbeError{
+			message:  "无法读取 Claude 订阅状态，请确认官方 Claude Code CLI 可正常运行后重试",
+			cause:    err,
+			exitCode: exitCode,
+		}
+	case strings.Contains(lower, "/usr/local/bin/cage-claude-account") &&
+		(strings.Contains(lower, "no such file") || strings.Contains(lower, "not found") || strings.Contains(lower, "permission denied")),
+		exitCode == 127 && !strings.Contains(lower, "unshare"):
+		return &accountProbeError{
+			message:  "客机账号组件缺失或不可执行，请同步环境组件后重试" + exitSuffix,
+			cause:    err,
+			exitCode: exitCode,
+		}
+	case exitCode == 255 ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "could not resolve") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "no route to host"):
+		return &accountProbeError{
+			message:  "无法连接客机以读取账号状态，请确认环境已启动" + exitSuffix,
+			cause:    err,
+			exitCode: exitCode,
+		}
+	default:
+		return &accountProbeError{
+			message:  "无法读取账号状态，请确认环境已启动并同步环境组件" + exitSuffix,
+			cause:    err,
+			exitCode: exitCode,
+		}
+	}
+}
+
+func isAccountProbeNamespacePermissionError(lower string) bool {
+	if strings.Contains(lower, "unshare") &&
+		(strings.Contains(lower, "operation not permitted") ||
+			strings.Contains(lower, "permission denied") ||
+			strings.Contains(lower, "not permitted") ||
+			strings.Contains(lower, "unshare failed") ||
+			strings.Contains(lower, "not found")) {
+		return true
+	}
+	if strings.Contains(lower, "setpriv") &&
+		(strings.Contains(lower, "invalid argument") ||
+			strings.Contains(lower, "operation not permitted") ||
+			strings.Contains(lower, "permission denied")) {
+		return true
+	}
+	if strings.Contains(lower, "mount:") &&
+		(strings.Contains(lower, "operation not permitted") ||
+			strings.Contains(lower, "permission denied") ||
+			strings.Contains(lower, "must be superuser")) {
+		return true
+	}
+	if strings.Contains(lower, "sudo:") &&
+		(strings.Contains(lower, "password is required") ||
+			strings.Contains(lower, "terminal is required") ||
+			strings.Contains(lower, "not allowed") ||
+			strings.Contains(lower, "effective uid is not 0")) {
+		return true
+	}
+	return false
 }
 
 func claudeSnapshotCommand(id string) string {

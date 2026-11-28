@@ -7,6 +7,18 @@ export function stopExitState(status, jobId) {
   return status.vm_running === false ? "exit" : "waiting";
 }
 
+// Once no job is running, vm_running may lag only briefly. A VM that keeps
+// reporting running after its stop finished, or a status that no longer names
+// this stop, cannot be confirmed; report it instead of waiting forever.
+export const stopConfirmationGraceMs = 20000;
+
+// tr is the caller's translator; the literals stay in tr() for the catalogs.
+export function stopUnconfirmedMessage(status, jobId, tr = (text) => text) {
+  if (status.job?.id === jobId)
+    return tr("停止任务已结束，但环境仍显示在运行，无法确认已安全停止。可以重试停止，或仅退出桌面应用。");
+  return tr("后台未报告本次停止任务的结果，无法确认环境已停止。可以重试停止，或仅退出桌面应用。");
+}
+
 // Exit owns its wait loop: boot failures and a stopped UI poll must not strand it.
 export async function stopAndExit({
   stop,
@@ -17,14 +29,18 @@ export async function stopAndExit({
   onStatus,
   timeoutMs = 4 * 60 * 1000,
   delay = () => new Promise((resolve) => setTimeout(resolve, 350)),
+  now = () => Date.now(),
+  confirmationGraceMs = stopConfirmationGraceMs,
+  tr = (text) => text,
 }) {
   const controller = new AbortController();
   const { signal } = controller;
   const deadline = setTimeout(() => controller.abort(), timeoutMs);
   let lastStatus;
+  let idleSince = null;
   try {
     const job = await stop(signal);
-    if (!job.id) throw new Error("停止请求未返回任务编号，请重试。");
+    if (!job.id) throw new Error(tr("停止请求未返回任务编号，请重试。"));
     while (!isCancelled()) {
       signal.throwIfAborted();
       const status = await readStatus(signal);
@@ -39,11 +55,15 @@ export async function stopAndExit({
       }
       signal.throwIfAborted();
       const state = stopExitState({ ...status, job: requested }, job.id);
-      if (state === "failed") throw new Error(requested.error || "环境停止任务已取消。");
+      if (state === "failed") throw new Error(requested.error || tr("环境停止任务已取消。"));
       if (state === "exit" && !status.job?.running) {
         await exit();
         return true;
       }
+      if (status.job?.running) idleSince = null;
+      else if (idleSince === null) idleSince = now();
+      else if (now() - idleSince >= confirmationGraceMs)
+        throw new Error(stopUnconfirmedMessage({ ...status, job: requested }, job.id, tr));
       await delay();
     }
     return false;

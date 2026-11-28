@@ -60,6 +60,9 @@ type packetManager struct {
 	controllerDone chan struct{}
 	writerDone     chan struct{}
 	dispatchDone   chan struct{}
+	// sequentialWrites runs read-only queries concurrently and enforces a full
+	// barrier around every mutating or handle-lifecycle packet.
+	sequentialWrites bool
 }
 
 type packetSender interface {
@@ -398,6 +401,17 @@ func (s *packetManager) dispatchOne(pkt orderedRequest, rwChan, cmdChan chan ord
 	if sequential {
 		return s.enqueueWorker(cmdChan, pkt)
 	}
+	if s.sequentialWrites {
+		if isConcurrentReadPacket(pkt.requestPacket) {
+			return s.enqueueWorker(rwChan, pkt)
+		}
+		if !s.waitIdle() {
+			pkt.adm.release()
+			return false
+		}
+		// A mutation must finish before a subsequent read starts.
+		return s.enqueueWorker(cmdChan, pkt) && s.waitIdle()
+	}
 	switch p := pkt.requestPacket.(type) {
 	case *sshFxpReadPacket, *sshFxpWritePacket:
 		return s.enqueueWorker(rwChan, pkt)
@@ -420,6 +434,16 @@ func (s *packetManager) dispatchOne(pkt orderedRequest, rwChan, cmdChan chan ord
 		return s.enqueueWorker(cmdChan, pkt)
 	default:
 		return s.enqueueWorker(cmdChan, pkt)
+	}
+}
+
+func isConcurrentReadPacket(p requestPacket) bool {
+	switch p.(type) {
+	case *sshFxpLstatPacket, *sshFxpStatPacket, *sshFxpFstatPacket,
+		*sshFxpReadlinkPacket, *sshFxpRealpathPacket, *sshFxpReadPacket:
+		return true
+	default:
+		return false
 	}
 }
 

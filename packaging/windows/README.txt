@@ -30,8 +30,7 @@ If recovery is interrupted, a .cage-installation.json record beside the
 application folder identifies the retained installation, staged and backup
 folders. Keep the record and those folders until recovery is complete.
 Automatic updates stop application launch while recovery remains incomplete.
-A manual upgrade closes the running copy of Cage in the selected folder.
-If the environment is active, save your work before confirming the stop.
+Stop the environment and quit Cage before running an installer manually.
 In-app updates stop the environment after your confirmation, verify the new
 installer and publisher, and restart the application after installation.
 If installation fails while the original program is intact, Cage reopens it
@@ -39,12 +38,13 @@ without replacing its directory. If the new version cannot become ready, Cage
 attempts to restore the previous program and keeps the latest personal files.
 Unsigned development builds cannot install automatic updates.
 
-When upgrading from an older version that locks the install folder, resolve any
-pending recovery record first. Save work, stop the environment, quit Cage and
-run the full installer as the same Windows user. If the old install folder
-contains a bound guest disk, select a separate application folder as prompted
-and keep the old folder and disk. Check your account, projects and environment
-after reopening Cage.
+When upgrading from Windows v0.1.7 to a version containing the updater fix,
+install the full fixed package manually once. Save work, stop the environment,
+and quit Cage, then run the installer under the same Windows user and keep the
+existing installation folder. Accounts, configuration, credentials, projects
+and environment disks are preserved. After checking the reopened application,
+use in-app updates for subsequent versions. Resolve any pending recovery record
+before attempting another installation.
 
 Uninstall using Windows Settings > Apps > Installed apps (Windows 11) or
 Apps & features (Windows 10). Uninstall removes application files and shortcuts.
@@ -55,3 +55,6 @@ Microsoft WebView2 is a shared runtime and is not removed by Cage uninstall.
 
 Getting started: https://github.com/Lee-xeo/Claude-Cage/blob/main/docs/windows.md
 Issues: https://github.com/Lee-xeo/Claude-Cage/issues
+
+Windows update checks follow the WILSONowo/Claude-Cage fork. For unsigned builds,
+download the installer from https://github.com/WILSONowo/Claude-Cage/releases.

@@ -197,8 +197,8 @@ func inspectStatusWithPIDFiles(instDir string, inst *limatype.Instance, y *limat
 }
 
 // ReadPIDFile returns 0 if the PID file does not exist, was written during a previous boot
-// of the host, or the process has already terminated (in which case the PID file will be
-// removed).
+// of the host, the PID was verifiably reused, or the process has already terminated
+// (in which case the PID file will be removed).
 func ReadPIDFile(path string) (int, error) {
 	// The boot is checked before the PID is read, so that a PID file of a previous boot is
 	// never trusted, not even when another process refreshes the marker in between.

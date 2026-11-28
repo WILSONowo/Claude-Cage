@@ -10,7 +10,7 @@ const { code } = await transformWithOxc(source, "claude-desktop.jsx", {
   jsx: { runtime: "classic" },
 });
 const componentModule = new Function("dependencies", `
-  const { React, useState, useRef, useEffect, api, useWindowVisibility,
+  const { React, useState, useRef, useEffect, api, nativeAvailable, useWindowVisibility,
     localStorage, setTimeout, clearTimeout, InlineSelect, Download,
     ChevronDown, ChevronUp, Monitor, PanelLeftOpen, Power, RefreshCw,
     BrowserUploads, ProjectDialog, SafetyMessage, RemoteView } = dependencies;
@@ -30,7 +30,7 @@ function fixture({ platform = "windows-11", native = true, visible = true, windo
   };
   const createElement = (type, values, ...children) => ({ type, props: { ...values, children: children.flat() } });
   const dependencies = {
-    React: { createElement },
+    React: { createElement }, nativeAvailable: () => true,
     useState(initial) {
       const slot = hooks[cursor++] ??= { value: typeof initial === "function" ? initial() : initial };
       return [slot.value, (next) => {

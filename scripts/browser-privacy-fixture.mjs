@@ -1,5 +1,5 @@
-// Real production controller; only deployment paths, headless display and a
-// private authenticated test-driving CDP route differ from the guest service.
+// Real production controller with test deployment paths, headless display,
+// mock keychain/basic password storage and a private test-driving CDP route.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -75,7 +75,7 @@ export async function createPrivacyController({ preferences, headless = true } =
   try {
     const sourceDirectory = new URL('../internal/cage/', import.meta.url);
     for (const name of await readdir(sourceDirectory))
-      if ((name.startsWith('browser-') && name.endsWith('.mjs')) || name === 'display-density.mjs' || name === 'native-input.mjs' || name === 'tailnet-client.mjs' || name === 'browser-extension-archive.py')
+      if ((name.startsWith('browser-') && name.endsWith('.mjs')) || name === 'device-observation.mjs' || name === 'display-density.mjs' || name === 'native-input.mjs' || name === 'tailnet-client.mjs' || name === 'browser-extension-archive.py')
         await cp(new URL(name, sourceDirectory), join(directory, name));
     await cp(new URL('split-extension', sourceDirectory), join(directory, 'extension'), { recursive: true });
     const windows = process.platform === 'win32';
@@ -88,6 +88,7 @@ export async function createPrivacyController({ preferences, headless = true } =
     const source = await readFile(new URL('browser-agent.mjs', sourceDirectory), 'utf8');
     const marker = 'const input = JSON.parse(text || "{}");';
     assert.ok(source.includes(marker));
+    assert.ok(source.includes('spawn(browserBinary, flags'), 'Update the isolated browser launch adapter');
     const literalPath = path => JSON.stringify(path).slice(1, -1);
     const adapted = source.replace('.update(splitDirectory)', windows ? ".update(splitDirectory, 'utf16le')" : '.update(splitDirectory)')
       .replaceAll('/home/cage-browser', () => literalPath(directory))

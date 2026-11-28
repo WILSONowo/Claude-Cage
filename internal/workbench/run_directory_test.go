@@ -60,7 +60,8 @@ func runDirectoryFixture(t *testing.T) (profile, base string) {
 func TestRunDirectoryFollowsSharedProjectsAndSubdirectories(t *testing.T) {
 	profile, base := runDirectoryFixture(t)
 	demo, docs := filepath.Join(base, "demo"), filepath.Join(base, "docs")
-	shares := &fakeRunShares{state: runProjects{Ready: true, Projects: []string{demo, docs, "/cage-client/abc"}}}
+	shares := &fakeRunShares{state: runProjects{Ready: true, Projects: []string{demo, "/cage-client/abc"},
+		Groups: []projectGroup{{Workspace: demo, Folders: []string{demo, docs}}}}}
 	ctx := context.Background()
 	never := func(string) (bool, error) { t.Fatal("asked to share an already shared folder"); return false, nil }
 
@@ -72,9 +73,9 @@ func TestRunDirectoryFollowsSharedProjectsAndSubdirectories(t *testing.T) {
 	if err != nil || got != guestPath(demo)+"/src/pkg" {
 		t.Fatalf("subdirectory = %q, %v", got, err)
 	}
-	// A second shared folder reconnects through its own saved grant.
+	// A second folder of a project connects through that project.
 	got, err = runDirectory(ctx, profile, docs, shares, never)
-	if err != nil || got != guestPath(docs) || shares.opened[len(shares.opened)-1] != docs {
+	if err != nil || got != guestPath(docs) || shares.opened[len(shares.opened)-1] != demo {
 		t.Fatalf("group folder = %q, %v, opened %v", got, err, shares.opened)
 	}
 	// A symlink into a project is followed to the project.
@@ -177,7 +178,7 @@ func TestRunDirectoryReadsTheStatusTheWorkbenchServes(t *testing.T) {
 	if err := writePrivate(filepath.Join(s.profile, "projects.json"), sharedProjects{Paths: []string{project}}); err != nil {
 		t.Fatal(err)
 	}
-	response := request(s, "GET", "/api/status", s.origin, "", true)
+	response := desktopRequestForTest(s, "GET", "/api/status", nil)
 	var state runProjects
 	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &state) != nil {
 		t.Fatalf("status: %d %s", response.Code, response.Body.String())

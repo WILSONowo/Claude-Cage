@@ -303,9 +303,11 @@ func TestLegacyPasswordlessWorkspaceReturnsActionableMobileState(t *testing.T) {
 	}
 	proof := randomToken()
 	s.phones.mu.Lock()
-	s.phones.record = &phoneRecord{Lookup: "lookup"}
-	s.phones.roomProof = proof
-	s.phones.roomCtx = context.Background()
+	s.phones.slots = []*phoneSlot{{
+		record:    phoneRecord{ID: "phone-1", Lookup: "lookup"},
+		roomProof: proof,
+		roomCtx:   context.Background(),
+	}}
 	s.phones.mu.Unlock()
 
 	if _, state := a.accessStateFor(false, true); state != accountAccessDesktopOnly {
@@ -315,16 +317,12 @@ func TestLegacyPasswordlessWorkspaceReturnsActionableMobileState(t *testing.T) {
 		t.Fatal("legacy passwordless workspace must not grant phone access")
 	}
 
-	got := windowsPhoneRequest(t, s, "GET", "/api/mobile/cli/projects", "", proof)
+	got := phoneRequestForTest(t, s, "GET", "/api/mobile/cli/projects", "", proof)
 	if got.Code != http.StatusLocked || got.Header().Get("X-Cage-Recovery") != "desktop-account-mobile-access" || !strings.Contains(got.Body.String(), "仅允许本机访问") || !strings.Contains(got.Body.String(), "设置密码") {
 		t.Fatalf("expected actionable legacy workspace prompt, got %d header=%q body=%q", got.Code, got.Header().Get("X-Cage-Recovery"), got.Body.String())
 	}
 
-	req := httptest.NewRequest(http.MethodGet, s.origin+"/api/mobile-pair", nil)
-	req.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
-	req.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token)})
-	pairStatus := httptest.NewRecorder()
-	s.handler().ServeHTTP(pairStatus, req)
+	pairStatus := desktopRequestForTest(s, "GET", "/api/mobile-pair", nil)
 	if pairStatus.Code != http.StatusOK || !strings.Contains(pairStatus.Body.String(), `"mobile_access_blocked":true`) {
 		t.Fatalf("expected desktop mobile-pair status to flag blocked mobile access: %d %s", pairStatus.Code, pairStatus.Body.String())
 	}
@@ -348,14 +346,14 @@ func TestLegacyPasswordlessWorkspaceReturnsActionableMobileState(t *testing.T) {
 	if err = a.trustedLogin("disable", "", devices); err != nil {
 		t.Fatal(err)
 	}
-	got = windowsPhoneRequest(t, s, "GET", "/api/mobile/cli/projects", "", proof)
+	got = phoneRequestForTest(t, s, "GET", "/api/mobile/cli/projects", "", proof)
 	if got.Code != http.StatusLocked || got.Header().Get("X-Cage-Recovery") != "desktop-account-mobile-access" || !strings.Contains(got.Body.String(), "记住我") {
 		t.Fatalf("expected remember-me prompt, got %d header=%q body=%q", got.Code, got.Header().Get("X-Cage-Recovery"), got.Body.String())
 	}
 
 	// Truly locked account reports normal locked state without recovery header.
 	a.lock()
-	got = windowsPhoneRequest(t, s, "GET", "/api/mobile/cli/projects", "", proof)
+	got = phoneRequestForTest(t, s, "GET", "/api/mobile/cli/projects", "", proof)
 	if got.Code != http.StatusLocked || got.Header().Get("X-Cage-Recovery") != "" || !strings.Contains(got.Body.String(), "Cage 已锁定") {
 		t.Fatalf("expected normal locked response, got %d header=%q body=%q", got.Code, got.Header().Get("X-Cage-Recovery"), got.Body.String())
 	}

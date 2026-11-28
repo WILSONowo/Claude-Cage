@@ -216,7 +216,7 @@ func TestTerminalManagerEvictsOldestEndedSessions(t *testing.T) {
 			t.Cleanup(manager.close)
 			var retained, live []*terminalSession
 			for i := 0; i < terminalLimit; i++ {
-				session := startControlledTerminal(t, &manager, "shell")
+				session := startControlledTerminal(t, &manager, nil, false, "shell")
 				if i < liveCount {
 					live = append(live, session)
 				} else {
@@ -226,7 +226,7 @@ func TestTerminalManagerEvictsOldestEndedSessions(t *testing.T) {
 				}
 			}
 			for i := 0; i < 3; i++ {
-				session := startControlledTerminal(t, &manager, "shell")
+				session := startControlledTerminal(t, &manager, nil, false, "shell")
 				live = append(live, session)
 				if count := len(manager.snapshot()); count != terminalLimit {
 					t.Fatalf("retained %d terminals after publication", count)
@@ -236,6 +236,12 @@ func TestTerminalManagerEvictsOldestEndedSessions(t *testing.T) {
 					if j <= i {
 						if got != nil {
 							t.Fatalf("oldest ended terminal %d survived eviction %d", j, i)
+						}
+						ended.mu.Lock()
+						dismissed := ended.dismissed
+						ended.mu.Unlock()
+						if !dismissed {
+							t.Fatal("evicted terminal was not dismissed")
 						}
 					} else if got != ended {
 						t.Fatalf("newer ended terminal %d was evicted early", j)
@@ -259,7 +265,7 @@ func TestTerminalManagerLimitCountsLiveSessions(t *testing.T) {
 		if i == 0 {
 			kind = "claude-login"
 		}
-		startControlledTerminal(t, &manager, kind)
+		startControlledTerminal(t, &manager, nil, i == 0, kind)
 	}
 	if err := manager.canStart(); !errors.Is(err, errTerminalLimit) || err.Error() != "最多同时运行 12 个终端，请先关闭或归档不用的会话" {
 		t.Fatalf("live terminal limit: %v", err)
@@ -279,7 +285,7 @@ func TestTerminalManagerCanStartDoesNotEvictHistory(t *testing.T) {
 	t.Cleanup(manager.close)
 	var retained []*terminalSession
 	for i := 0; i < terminalLimit; i++ {
-		session := startControlledTerminal(t, &manager, "shell")
+		session := startControlledTerminal(t, &manager, nil, false, "shell")
 		_ = session.file.Close()
 		awaitTerminalSignal(t, session.done)
 		retained = append(retained, session)
@@ -296,8 +302,57 @@ func TestTerminalManagerCanStartDoesNotEvictHistory(t *testing.T) {
 		t.Fatal("admission check or failed startup changed history")
 	}
 	for _, session := range retained {
-		if manager.get(session.id) != session {
+		session.mu.Lock()
+		dismissed := session.dismissed
+		session.mu.Unlock()
+		if manager.get(session.id) != session || dismissed {
 			t.Fatal("admission check or failed startup evicted a terminal")
+		}
+	}
+}
+
+func TestTerminalManagerReplacementKeepsHistory(t *testing.T) {
+	var manager terminalManager
+	t.Cleanup(manager.close)
+	var retained []*terminalSession
+	for i := 0; i < terminalLimit; i++ {
+		session := startControlledTerminal(t, &manager, nil, false, "claude-login")
+		_ = session.file.Close()
+		awaitTerminalSignal(t, session.done)
+		retained = append(retained, session)
+	}
+	previous := retained[len(retained)-1]
+	replacement := startControlledTerminal(t, &manager, previous, false, "claude")
+	if replacement.id != previous.id || manager.get(previous.id) != replacement || len(manager.snapshot()) != terminalLimit {
+		t.Fatal("replacement changed its identity or evicted history")
+	}
+	for _, session := range retained[:len(retained)-1] {
+		if manager.get(session.id) != session {
+			t.Fatal("replacement evicted an unrelated ended terminal")
+		}
+	}
+}
+
+func TestTerminalManagerReplacementIgnoresLiveLimit(t *testing.T) {
+	var manager terminalManager
+	t.Cleanup(manager.close)
+	var live []*terminalSession
+	for i := 0; i < terminalLimit; i++ {
+		live = append(live, startControlledTerminal(t, &manager, nil, false, "shell"))
+	}
+	previous := newTerminalSession(nil)
+	previous.id, previous.kind, previous.closed = "previous-login", "claude-login", true
+	close(previous.done)
+	manager.mu.Lock()
+	manager.sessions[previous.id] = previous
+	manager.mu.Unlock()
+	replacement := startControlledTerminal(t, &manager, previous, false, "claude")
+	if replacement.id != previous.id || manager.get(previous.id) != replacement || len(manager.snapshot()) != terminalLimit+1 {
+		t.Fatal("replacement changed its identity or evicted another terminal")
+	}
+	for _, session := range live {
+		if manager.get(session.id) != session || session.ended() {
+			t.Fatal("replacement evicted or closed a live terminal")
 		}
 	}
 }
@@ -323,11 +378,11 @@ func newControlledSession() (*terminalSession, *controlledTerminal) {
 	return session, file
 }
 
-func startControlledTerminal(t *testing.T, manager *terminalManager, kind string) *terminalSession {
+func startControlledTerminal(t *testing.T, manager *terminalManager, previous *terminalSession, background bool, kind string) *terminalSession {
 	t.Helper()
 	file := newControlledTerminal()
 	close(file.waitRelease)
-	session, err := manager.startSessionWithPTY(nil, "/project", kind, claudeSelection{}, nil, func() (terminalPTY, error) {
+	session, err := manager.startReplacing(terminalRequest{afterLogin: previous, BackgroundLogin: background}, nil, "/project", kind, claudeSelection{}, nil, func() (terminalPTY, error) {
 		return file, nil
 	})
 	if err != nil {
@@ -433,5 +488,64 @@ func TestTerminalQueuedInputKeepsAdmissionOrder(t *testing.T) {
 			t.Fatalf("queued input lost or reordered %s: %q", line, text)
 		}
 		previous = index
+	}
+}
+
+func TestTerminalSplitLoginInput(t *testing.T) {
+	for _, kind := range []string{"shell", "claude"} {
+		session := terminalSession{kind: kind, inputs: make(chan string, 8)}
+		for _, input := range []string{"ordinary", "\r", "/lo", "gi", "n"} {
+			if err := session.enqueueInput(t.Context(), input); err != nil {
+				t.Fatal(err)
+			}
+			if !session.loginRequested.IsZero() {
+				t.Fatalf("%s detected login before it was submitted", kind)
+			}
+		}
+		if err := session.enqueueInput(t.Context(), "\r"); err != nil {
+			t.Fatal(err)
+		}
+		if session.loginRequested.IsZero() != (kind == "shell") {
+			t.Fatalf("unexpected login detection for %s", kind)
+		}
+	}
+}
+
+func TestTerminalInputBurstWaitsForWriterInOrder(t *testing.T) {
+	session := terminalSession{kind: "shell", inputs: make(chan string, 8)}
+	received := make(chan string, 64)
+	go func() {
+		// A slow PTY writer: the burst below overruns the queue several times.
+		for input := range session.inputs {
+			time.Sleep(time.Millisecond)
+			received <- input
+		}
+	}()
+	var want []string
+	for i := range 32 {
+		input := fmt.Sprintf("\x1b[?%dc", i)
+		want = append(want, input)
+		if err := session.enqueueInputWait(t.Context(), input, 5*time.Second); err != nil {
+			t.Fatalf("burst input %d: %v", i, err)
+		}
+	}
+	for i, input := range want {
+		if got := <-received; got != input {
+			t.Fatalf("input %d reordered: %q", i, got)
+		}
+	}
+	close(session.inputs)
+
+	blocked := terminalSession{kind: "shell", inputs: make(chan string, 1)}
+	if err := blocked.enqueueInputWait(t.Context(), "a", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := blocked.enqueueInputWait(t.Context(), "b", 30*time.Millisecond); !errors.Is(err, errTerminalInputFull) {
+		t.Fatalf("stalled writer returned %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := blocked.enqueueInputWait(ctx, "b", time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled request returned %v", err)
 	}
 }

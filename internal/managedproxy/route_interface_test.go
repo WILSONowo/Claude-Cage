@@ -173,7 +173,7 @@ func TestBindInterfaceCrossPlatformMacOSAndLinuxSubnets(t *testing.T) {
 	}
 }
 
-func TestBindInterfaceDialerProxyChains(t *testing.T) {
+func TestBindInterfaceDialerProxyChainsAndAccountRouteClones(t *testing.T) {
 	ifaces := []hostInterface{
 		{name: "WLAN 5", prefixes: []netip.Prefix{netip.MustParsePrefix("192.168.1.50/24")}},
 		{name: "Tailscale", prefixes: []netip.Prefix{netip.MustParsePrefix("100.100.1.5/32")}},
@@ -203,7 +203,9 @@ func TestBindInterfaceDialerProxyChains(t *testing.T) {
 	pubExit := s.Sources[0].Nodes[2].ID
 
 	// Case 1: Explicit chain pub-entry -> ts-node.
-	// The relay reaches this hop, so the host must not bind its interface.
+	// The main ts-node entry has dialer-proxy: pub-entry (must NOT bind to host
+	// Tailscale), while its direct account-route clone "route-"+tsNode has no
+	// dialer-proxy (MUST bind to host Tailscale).
 	s.Chain = []string{pubEntry, tsNode}
 	s.Selected = tsNode
 	raw, err := s.Runtime(profile)
@@ -217,6 +219,9 @@ func TestBindInterfaceDialerProxyChains(t *testing.T) {
 	_, nodes := proxyMapByName(t, bound)
 	if got, has := nodes[tsNode]["interface-name"]; has {
 		t.Fatalf("chained remote Tailscale hop should not bind to host Tailscale: %v", got)
+	}
+	if nodes["route-"+tsNode]["interface-name"] != "Tailscale" {
+		t.Fatalf("direct account-route clone = %v, want Tailscale", nodes["route-"+tsNode]["interface-name"])
 	}
 
 	// Case 2: Explicit chain ts-node -> pub-exit.

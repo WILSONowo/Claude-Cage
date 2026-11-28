@@ -8,6 +8,27 @@ internal static class UpdateInstaller
 {
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern int MessageBoxW(IntPtr owner, string text, string title, uint flags);
+    private const string InstallationMutex = @"Global\Cage.Installation";
+    private static string TransactionMutex(string target) =>
+        @"Global\Cage.Update-" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(target.ToUpperInvariant())));
+
+    // NSIS only probes the installed images once before unpacking. A Cage
+    // started after that keeps running from the folder detach renames.
+    public static bool InstallationInProgress(string target, bool launchedByUpdate)
+    {
+        return Exists(InstallationMutex) || (!launchedByUpdate && Exists(TransactionMutex(target)));
+        static bool Exists(string name)
+        {
+            try
+            {
+                if (!Mutex.TryOpenExisting(name, out var mutex)) return false;
+                mutex.Dispose(); return true;
+            }
+            catch (UnauthorizedAccessException) { return true; }
+            catch (IOException) { return false; }
+        }
+    }
+
     public static void VerifyArchive(string path, string hash, string version, string publisher)
     {
         UpdatePolicy.DownloadPath(path, AppUpdater.Root); UpdatePolicy.PlainPath(path);
@@ -30,6 +51,7 @@ internal static class UpdateInstaller
         var committed = false;
         var succeeded = false;
         Process? launched = null;
+        Mutex? transaction = null;
         try
         {
             using var inputTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
@@ -46,33 +68,44 @@ internal static class UpdateInstaller
             Directory.SetCurrentDirectory(AppUpdater.Root);
             if (File.ReadAllText(Path.Combine(plan.Target, "Cage.install-id")).Trim() != "io.github.lee-xeo.claude-cage")
                 throw new IOException("请先使用 Cage 安装程序安装应用，再自动更新");
+            UpdateRecovery.EnsureNoPendingTransaction(plan.Target);
             var original = Path.Combine(plan.Target, "Cage.exe");
-            var ownPublisher = Authenticode.Publisher(Environment.ProcessPath!);
-            if (plan.Publisher != ownPublisher) throw new IOException("安装计划发布者不匹配");
-            Authenticode.SamePublisher(original, ownPublisher);
+            var targetPublisher = Authenticode.OwnPublisher();
+            if (plan.Publisher != targetPublisher) throw new IOException("安装计划发布者不匹配");
+            Authenticode.SamePublisher(original, targetPublisher);
             if (!UpdatePolicy.IsNewer(plan.Version, FileVersionInfo.GetVersionInfo(original).ProductVersion ?? ""))
                 throw new IOException("更新版本必须高于当前安装版本");
-            VerifyArchive(plan.Archive, plan.Digest, plan.Version, ownPublisher);
+            VerifyArchive(plan.Archive, plan.Digest, plan.Version, targetPublisher);
             // Hold the verified file open without write/delete sharing until the
             // installer exits. Another process cannot swap it after verification.
             await using var archiveLock = new FileStream(plan.Archive, FileMode.Open, FileAccess.Read, FileShare.Read);
-            VerifyArchive(plan.Archive, plan.Digest, plan.Version, ownPublisher);
-            using var parent = Process.GetProcessById(plan.ParentPid);
-            if (parent.StartTime.ToUniversalTime().Ticks != plan.ParentStartTicks ||
-                !string.Equals(parent.MainModule?.FileName, original, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("更新请求进程身份不匹配");
+            VerifyArchive(plan.Archive, plan.Digest, plan.Version, targetPublisher);
+            using var parent = new UpdateProcess(plan.ParentPid, plan.ParentStartTicks).Pin(original);
+            using var relay = plan.Clients?.Relay?.Pin(original);
+            using var terminal = plan.Clients?.Terminal?.Pin(UpdateRecovery.BackendPath(plan.Target));
+            // Different profiles can refer to one installed program. Keep its
+            // snapshot, replacement and potential recovery in a single transaction.
+            transaction = new Mutex(false, TransactionMutex(plan.Target), out bool onlyInstaller);
+            if (!onlyInstaller) { Console.WriteLine("BUSY"); await Console.Out.FlushAsync(); return 1; }
             backup = Path.Combine(AppUpdater.Root, "previous-" + plan.Confirmation);
             if (Directory.Exists(backup)) throw new IOException("更新备份目录已存在");
             // Preparation is reversible and completes before the controller stops.
             CopyTree(plan.Target, backup);
-            Authenticode.SamePublisher(UpdateRecovery.BackendPath(backup), ownPublisher);
+            Authenticode.SamePublisher(UpdateRecovery.BackendPath(backup), targetPublisher);
             Console.WriteLine("READY"); await Console.Out.FlushAsync();
             // Allow time for the user's decision, guest poweroff and controller handoff.
             inputTimeout.CancelAfter(TimeSpan.FromMinutes(12));
             if (await Console.In.ReadLineAsync(inputTimeout.Token) != "COMMIT") return 1;
             committed = true;
-            await parent.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(45));
-            VerifyArchive(plan.Archive, plan.Digest, plan.Version, ownPublisher);
+            if (plan.Clients != null)
+            {
+                // The caller may release its executable as soon as it receives this acknowledgement.
+                try { Console.WriteLine("COMMITTED"); await Console.Out.FlushAsync(); }
+                catch (IOException) { } // An accepted installation survives its caller disconnecting.
+            }
+            await Task.WhenAll(new[] { parent, relay, terminal }.OfType<Process>().Select(process => process.WaitForExitAsync()))
+                .WaitAsync(TimeSpan.FromSeconds(45));
+            VerifyArchive(plan.Archive, plan.Digest, plan.Version, targetPublisher);
             // NSIS requires /D= to be the final, unquoted argument; the executable
             // path is passed separately and no command shell is involved.
             var diagnosticOption = installerDiagnostics == null ? "" : $"/DIAGNOSTICS=\"{installerDiagnostics}\" ";
@@ -88,7 +121,7 @@ internal static class UpdateInstaller
                 if (installer.ExitCode != 0) throw new IOException($"Windows 安装程序未完成安装（退出码 {installer.ExitCode}）");
             }
             EnsureInstallationComplete(plan.Target);
-            Authenticode.SamePublisher(original, ownPublisher);
+            Authenticode.SamePublisher(original, targetPublisher);
             if (FileVersionInfo.GetVersionInfo(original).ProductVersion != plan.Version)
                 throw new IOException("安装后版本不匹配");
             var marker = Path.Combine(AppUpdater.Root, "launch-" + plan.Confirmation + ".json");
@@ -131,15 +164,17 @@ internal static class UpdateInstaller
                 {
                     // NSIS and this helper both require a newly created named
                     // object and retain its handle for the entire transaction.
-                    using var installationLock = new Mutex(false, "Global\\Cage.Installation", out var ownsInstallation);
+                    using var installationLock = new Mutex(false, InstallationMutex, out var ownsInstallation);
                     if (!ownsInstallation) throw new IOException("另一个安装或卸载正在进行，已保留更新备份，请等待完成后恢复。");
                     EnsureInstallationComplete(plan.Target);
                     if (UpdateRecovery.OriginalIntact(plan.Target, backup))
                     {
                         Authenticode.SamePublisher(Path.Combine(plan.Target, "Cage.exe"), plan.Publisher);
                         Result(false, "更新未完成，原应用已保留：" + detail);
-                        Process.Start(new ProcessStartInfo(Path.Combine(plan.Target, "Cage.exe")) { UseShellExecute = false, WorkingDirectory = plan.Target });
                         UpdateRecovery.CleanupDirectory(backup); backup = null;
+                        // The restored App refuses to start while either lock exists.
+                        installationLock.Dispose(); transaction?.Dispose(); transaction = null;
+                        Process.Start(new ProcessStartInfo(Path.Combine(plan.Target, "Cage.exe")) { UseShellExecute = false, WorkingDirectory = plan.Target });
                         return 1;
                     }
                     if (!installerStarted) throw new IOException("原应用在安装前发生变化，备份已保留，请核对安装目录后重试。");
@@ -173,10 +208,12 @@ internal static class UpdateInstaller
                         await PreserveFiles("complete", "", plan.Target, receipt);
                         throw;
                     }
+                    await UpdateRecovery.StopDetachedCandidate(backup, failed, TimeSpan.FromSeconds(30));
                     await PreserveFiles("cleanup", failed, plan.Target, receipt);
                     EnsureInstallationComplete(plan.Target);
                     UpdateRecovery.CleanupDirectory(backup); backup = null;
                     Result(false, "更新未完成，已恢复原应用：" + detail);
+                    installationLock.Dispose(); transaction?.Dispose(); transaction = null;
                     Process.Start(new ProcessStartInfo(Path.Combine(plan.Target, "Cage.exe")) { UseShellExecute = false, WorkingDirectory = plan.Target });
                     return 1;
                 }
@@ -199,6 +236,7 @@ internal static class UpdateInstaller
             if (succeeded && plan != null && backup != null)
                 UpdateRecovery.CleanupAfterSuccess(backup, Path.GetDirectoryName(plan.Archive)!, Path.Combine(AppUpdater.Root, "launch-" + plan.Confirmation + ".json"));
             else if (!committed) UpdateRecovery.CleanupDirectory(backup);
+            transaction?.Dispose();
         }
     }
 

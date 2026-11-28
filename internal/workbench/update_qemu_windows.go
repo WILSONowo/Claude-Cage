@@ -13,7 +13,6 @@ import (
 
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/guestos"
 	"github.com/sylvinus/agent-vm/internal/vm"
 )
 
@@ -22,9 +21,6 @@ import (
 func updateQEMUInstances(profile string) (map[string]int, error) {
 	if containerenv.Configured(profile) {
 		return nil, nil
-	}
-	if binding, err := guestos.LoadWindowsProfile(profile); err != nil || binding != nil {
-		return nil, err
 	}
 	dirs := make(map[string]int)
 	for _, name := range []string{cage.InstanceName(profile, cage.EnvironmentDir(profile)), "base-building"} {

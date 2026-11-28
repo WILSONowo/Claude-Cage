@@ -103,6 +103,18 @@ func WithRSSequential() RequestServerOption {
 	}
 }
 
+// WithRSSequentialWrites runs read-only, side-effect-free requests (LSTAT,
+// STAT, FSTAT, READLINK, REALPATH, READ) concurrently across workers while
+// serializing every mutating or handle-lifecycle request behind a full barrier.
+// This preserves strict write ordering (writes, renames, FSETSTAT, and
+// subsequent reads/FSTATs never reorder) while allowing concurrent directory
+// metadata scans and reads to saturate host I/O.
+func WithRSSequentialWrites() RequestServerOption {
+	return func(rs *RequestServer) {
+		rs.pktMgr.sequentialWrites = true
+	}
+}
+
 // WithRSWriteTimeout bounds one response packet write by d. The deadline runs
 // only during that send and resets when the send completes; partial writes
 // within the same packet do not extend it. Idle reads are not closed. Serve returns

@@ -33,17 +33,14 @@ func TestWindowsSocketLookupAcrossTemp(t *testing.T) {
 	}
 	// Place the legacy fixture on the local volume to exercise real Windows
 	// AF_UNIX transport even when a runner's TEMP does not support sockets.
-	temp, err := os.MkdirTemp(".", "socket-")
+	base, err := host.PrivateSocketDir(t.TempDir(), len(`\cage-proxy-0000000000000000\control.sock`), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(temp)
-	base, err := filepath.Abs(temp)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { _ = os.Remove(base) })
 	hash := sha256.Sum256([]byte(filepath.Clean(profile)))
 	legacy := filepath.Join(base, fmt.Sprintf("cage-proxy-%x", hash[:8]), "control.sock")
+	t.Cleanup(func() { _ = os.Remove(filepath.Dir(legacy)) })
 	for _, test := range []struct{ name, path string }{{"legacy", legacy}, {"deterministic", stable}} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.path == stable {

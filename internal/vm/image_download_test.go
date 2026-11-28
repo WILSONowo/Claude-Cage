@@ -5,8 +5,10 @@ import (
 	"crypto/sha512"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -71,6 +73,61 @@ func TestImageDownloadSummaryNamesDebianMirrors(t *testing.T) {
 	for _, err := range []error{nil, errors.New("failed to start: exit status 1"), errors.New("failed to download the nerdctl archive")} {
 		if got := ImageDownloadSummary(err); got != "" {
 			t.Fatalf("%v summarized as %q", err, got)
+		}
+	}
+}
+
+// #713: a host proxy that refuses the connection is not a mirror failure.
+func TestImageDownloadSummaryNamesHostProxyFailure(t *testing.T) {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := closed.Addr().String()
+	closed.Close()
+	var lines []string
+	for i, scheme := range []string{"http", "socks5"} {
+		proxy, _ := url.Parse(scheme + "://" + address)
+		client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}}
+		location := debianImageMirrors[i].base + "debian.qcow2"
+		_, err := client.Get(location)
+		if err == nil {
+			t.Fatalf("%s proxy at a closed port answered", scheme)
+		}
+		lines = append(lines, fmt.Sprintf("failed to download `%s`: %v", location, err))
+	}
+	got := ImageDownloadSummary(errors.New(strings.Join(lines, "\n")))
+	if want := ImageDownloadMarker + " official:proxy:none nju:proxy:none"; got != want {
+		t.Fatalf("summary = %q, want %q\nfrom %s", got, want, strings.Join(lines, "\n"))
+	}
+}
+
+// #841: hostproxy stops a download before any dial when the host's proxy
+// settings or PAC cannot be resolved. These are its messages, as net/http
+// returns them from the Proxy function.
+func TestImageDownloadSummaryNamesHostProxySettingsFailure(t *testing.T) {
+	for _, message := range []string{
+		"无法解析主机系统代理或 PAC，请检查 Clash 等代理软件后重试；未切换直连",
+		"此构建无法读取 macOS 系统代理，请使用正式原生构建或设置 HTTPS_PROXY；未切换直连",
+		"无法读取主机桌面代理设置，请检查代理软件或设置 HTTPS_PROXY；未切换直连",
+		"此 Linux 构建暂不解析桌面 PAC，请启用主机 TUN 或设置 HTTPS_PROXY 后继续下载",
+		"无法读取主机系统代理，未切换直连：The operation timed out",
+		"无法解析主机自动代理：timeout",
+		"主机自动代理返回空地址，未切换直连",
+		"主机 PAC/自动代理解析失败，未切换直连，请检查代理软件：x",
+		"主机代理地址无效，请检查系统代理设置",
+		"主机代理协议不受支持，请使用 HTTP 或 SOCKS5 系统代理",
+		"主机代理设置无效，请检查系统代理设置",
+	} {
+		client := &http.Client{Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return nil, errors.New(message) }}}
+		location := debianImageMirrors[0].base + "debian.qcow2"
+		_, err := client.Get(location)
+		if err == nil {
+			t.Fatal("request without a proxy decision succeeded")
+		}
+		got := ImageDownloadSummary(fmt.Errorf("failed to download `%s`: %w", location, err))
+		if want := ImageDownloadMarker + " official:proxy-config:none"; got != want {
+			t.Errorf("%q: summary = %q, want %q", message, got, want)
 		}
 	}
 }

@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
     [switch]$Release,
@@ -26,6 +26,9 @@ $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 if (Test-Path -LiteralPath (Join-Path $OutputDirectory 'Uninstall.exe')) { throw 'Do not build over an installed application. Choose a separate output directory and use the installer to upgrade.' }
 Assert-NoCageDataInBuildOutput $OutputDirectory
 Assert-WindowsWorkbenchTestBase
+Assert-WindowsInteractiveDesktop
+Assert-WindowsBuildDirectoryIntegrity $repository
+if (Test-Path -LiteralPath $OutputDirectory) { Assert-WindowsBuildDirectoryIntegrity $OutputDirectory }
 $version = Get-CageVersion $repository
 $signed = $Release -or $Sign
 if ($signed) { Assert-WindowsSigningConfiguration }
@@ -49,6 +52,7 @@ $go = $tools['Go']
 $dotnet = $tools['.NET SDK']
 $node = $tools['Node.js']
 $sevenZip = $tools['7-Zip']
+Assert-SevenZipFormats $sevenZip
 $dependencies = Get-Content -LiteralPath (Join-Path $repository 'packaging/windows/dependencies.json') -Raw | ConvertFrom-Json
 $stage = Join-Path $repository ("_output/windows-build-" + [guid]::NewGuid().ToString('N'))
 $savedGoOS, $savedGoArch, $savedCGO = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
@@ -58,7 +62,8 @@ $moveEvidence = $null
 Push-Location $repository
 try {
     $sdk = (Get-Content -LiteralPath 'global.json' -Raw | ConvertFrom-Json).sdk.version
-    $actualSdk = (& $dotnet '--version' | Select-Object -Last 1)
+    try { $actualSdk = (& $dotnet '--version' | Select-Object -Last 1) }
+    catch { throw "Install .NET SDK $sdk from global.json before building. $($_.Exception.Message)" }
     if ($actualSdk -ne $sdk) { throw "Expected .NET SDK $sdk from global.json; found $actualSdk." }
     foreach ($module in @('.', 'tools/tailnet')) {
         Push-Location $module
@@ -68,8 +73,7 @@ try {
             Invoke-BuildTool $go @('list', '-m')
         } finally { Pop-Location }
     }
-    $qemuBuilt = Join-Path $DependencyCache 'qemu-cage'
-    & (Join-Path $PSScriptRoot 'build-qemu-windows.ps1') -DependencyCache $DependencyCache -OutputDirectory $qemuBuilt
+    $qemuBuilt = & (Join-Path $PSScriptRoot 'build-qemu-windows.ps1') -DependencyCache $DependencyCache -UseFingerprintCache
     Invoke-BuildTool $node @('scripts/bundle-cloud-kit.mjs', '--prefetch')
     if (-not $SkipUI) {
         Invoke-BuildTool $tools['npm'] @('--prefix', 'ui', 'ci', '--no-audit', '--no-fund')
@@ -95,17 +99,6 @@ try {
     $resources = Join-Path $app 'resources'
     New-Item -ItemType Directory -Path $resources -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $resources 'runtime') -Force | Out-Null
-    $guestSetup = New-Item -ItemType Directory -Path (Join-Path $resources 'guest-os')
-    Copy-Item -LiteralPath 'scripts/guest-os/new-windows-test-vm.ps1' -Destination (Join-Path $guestSetup.FullName 'new-windows-guest.ps1')
-    Copy-Item -LiteralPath 'scripts/guest-os/windows-host-image.ps1' -Destination $guestSetup.FullName
-    foreach ($file in @('windows-guest-media.ps1', 'install-guest-powershell.cmd', 'setup-windows-guest.ps1', 'complete-windows-guest.ps1', 'install-windows-host-manager.ps1', 'install-windows-workbench-components.ps1', 'initialize-windows-workbench-user.ps1', 'windows-host-enrollment.ps1', 'maintain-windows-workbench.ps1', 'update-windows-workbench-components.ps1', 'publish-windows-component-manifest.ps1', 'windows-workbench-packages.ps1')) {
-        Copy-Item -LiteralPath (Join-Path 'scripts/guest-os' $file) -Destination $guestSetup.FullName
-    }
-    $bridgeSetup = New-Item -ItemType Directory -Path (Join-Path $guestSetup.FullName 'guest-clipboard-windows')
-    foreach ($file in @('install.ps1', 'install-network.ps1')) {
-        Copy-Item -LiteralPath (Join-Path 'scripts/guest-os/guest-clipboard-windows' $file) -Destination $bridgeSetup.FullName
-    }
-    & (Join-Path $PSScriptRoot 'guest-os/build-windows-workbench-payload.ps1') -Destination (Join-Path $guestSetup.FullName 'payload')
     $tailnetAssets = Join-Path $repository 'internal/tailnetassets/assets'
     New-Item -ItemType Directory -Path $tailnetAssets -Force | Out-Null
     foreach ($tailnetArch in @('amd64','arm64')) {
@@ -122,8 +115,18 @@ try {
     $tags = 'external_hcs,external_wsl2,yq_noxml,yq_nolua,yq_noini,yq_nohcl,yq_notoml,yq_noprops,yq_nocsv,yq_nouri,yq_nobase64,yq_nosh,yq_noshell'
     $ldflags = "-s -w -X github.com/sylvinus/agent-vm/internal/version.Version=$version -X github.com/lima-vm/lima/v2/pkg/version.Version=$limaVersion"
     Invoke-BuildTool $go @('build', '-trimpath', '-tags', $tags, '-ldflags', $ldflags, '-o', (Join-Path $resources 'cage.exe'), './cmd/cage')
-    Invoke-BuildTool (Join-Path $resources 'cage.exe') @('verify-vm-assets')
-    Invoke-BuildTool (Join-Path $resources 'cage.exe') @('verify-web-assets')
+    $savedVerifyTemp = $env:TEMP; $savedVerifyTmp = $env:TMP
+    try {
+        if ($env:CAGE_TEMP) {
+            $verifyTemp = [IO.Path]::GetFullPath($env:CAGE_TEMP)
+            New-Item -ItemType Directory -Path $verifyTemp -Force | Out-Null
+            $env:TEMP = $verifyTemp; $env:TMP = $verifyTemp
+        }
+        Invoke-BuildTool (Join-Path $resources 'cage.exe') @('verify-vm-assets')
+        Invoke-BuildTool (Join-Path $resources 'cage.exe') @('verify-web-assets')
+    } finally {
+        $env:TEMP = $savedVerifyTemp; $env:TMP = $savedVerifyTmp
+    }
     Invoke-BuildTool $dotnet @('publish', 'desktop/windows/Cage.Windows.csproj', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
         '-p:EnableWindowsTargeting=true', '-p:PublishSingleFile=true', '-p:RestoreLockedMode=true', "-p:Version=$version", "-p:InformationalVersion=$version", '-o', $app)
     Get-ChildItem -LiteralPath $app -File | Where-Object { $_.Extension -in @('.pdb', '.xml') } | Remove-Item -Force

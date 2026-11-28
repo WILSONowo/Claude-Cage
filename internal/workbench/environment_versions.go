@@ -72,12 +72,36 @@ type toolVersion struct {
 	Required string `json:"required"`
 }
 
+const guestVersionSnapshot = `python3 - <<'CAGE_VERSIONS'
+import json,subprocess,os,re
+from pathlib import Path
+p=Path('/etc/claude-cage/components.json')
+def updating(): return any(p.with_name(name).exists() for name in ('components.pending','components.updating'))
+pending=updating()
+try: manifest=json.loads(p.read_text())
+except (OSError,ValueError): manifest=None
+if p.with_suffix('.updating').exists():
+ manifest=manifest if isinstance(manifest,dict) else {}
+ manifest['updating']=True
+versions={}
+env={**os.environ,'DISABLE_AUTOUPDATER':'1','PATH':str(Path.home()/'.local/bin')+':'+os.environ.get('PATH','')}
+code_server_version=re.compile(r'^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?(?:\s|$)')
+# code-server reads a config even for --version. Use an existing, empty file
+# so a version query neither creates nor depends on the user's config.
+for name,args in {'chromium':['/usr/bin/chromium','--version'],'code_server':['code-server','--version','--config','/dev/null'],'claude':['claude','--version'],'gh':['gh','--version'],'git':['git','--version'],'mise':[str(Path.home()/'.local/bin/mise'),'--version']}.items():
+ try:
+  result=subprocess.run(args,env=env,capture_output=True,text=True,timeout=4)
+  lines=result.stdout.strip().splitlines() if result.returncode==0 else []
+  if name=='code_server':
+   # First-run configuration can print a notice before the version.
+   lines=(line.strip() for line in lines if code_server_version.match(line.lstrip()))
+  versions[name]=next(iter(lines),'')[:200]
+ except (OSError,subprocess.TimeoutExpired): versions[name]=''
+print(json.dumps({'manifest':manifest,'tools':versions,'pending':pending or updating()}))
+CAGE_VERSIONS`
+
 // Version commands run only for this explicit request, never in status polling.
 func (s *Server) environmentVersions(w http.ResponseWriter, r *http.Request) {
-	if s.macosGuest != nil || s.windowsGuest != nil {
-		s.nativeEnvironmentVersions(w, r)
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 	running := s.vmRunning()
@@ -91,25 +115,7 @@ func (s *Server) environmentVersions(w http.ResponseWriter, r *http.Request) {
 	generation := s.guestUpdateGeneration
 	s.mu.Unlock()
 	if running {
-		data, err := s.guest(ctx, `python3 - <<'CAGE_VERSIONS'
-import json,subprocess,os
-from pathlib import Path
-p=Path('/etc/claude-cage/components.json')
-def updating(): return any(p.with_name(name).exists() for name in ('components.pending','components.updating'))
-pending=updating()
-try: manifest=json.loads(p.read_text())
-except (FileNotFoundError,ValueError): manifest=None
-versions={}
-env={**os.environ,'DISABLE_AUTOUPDATER':'1','PATH':str(Path.home()/'.local/bin')+':'+os.environ.get('PATH','')}
-browser='/usr/local/lib/workbench-browser/chromium'
-if not os.path.isfile(browser): browser='/usr/bin/chromium'
-for name,args in {'chromium':[browser,'--version'],'code_server':['code-server','--version'],'claude':['claude','--version'],'gh':['gh','--version'],'git':['git','--version'],'mise':[str(Path.home()/'.local/bin/mise'),'--version']}.items():
- try:
-  result=subprocess.run(args,env=env,capture_output=True,text=True,timeout=4)
-  versions[name]=result.stdout.strip().splitlines()[0][:200] if result.returncode==0 and result.stdout.strip() else ''
- except (OSError,subprocess.TimeoutExpired): versions[name]=''
-print(json.dumps({'manifest':manifest,'pending':pending or updating(),'tools':versions}))
-CAGE_VERSIONS`)
+		data, err := s.guest(ctx, guestVersionSnapshot)
 		var snapshot struct {
 			Manifest *cage.GuestManifest `json:"manifest"`
 			Pending  bool                `json:"pending"`
@@ -189,24 +195,15 @@ func (s *Server) noteGuestUpdateRequired(generation uint64, detail string) {
 }
 
 func (s *Server) updateEnvironment(w http.ResponseWriter, r *http.Request) {
-	if err := s.nativeMaintenancePreflight(); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
-	}
+
 	s.launchRequest(w, r, "environment-update", s.synchronizeEnvironment)
 }
 func (s *Server) updateEnvironmentTools(w http.ResponseWriter, r *http.Request) {
-	if err := s.nativeMaintenancePreflight(); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
-	}
+
 	s.launchRequest(w, r, "environment-tools", s.upgradeEnvironmentTools)
 }
 
 func (s *Server) synchronizeEnvironment() error {
-	if s.macosGuest != nil || s.windowsGuest != nil {
-		return s.maintainNativeComponents(false)
-	}
 	if !s.vmRunning() {
 		return errors.New("请先启动 Cage 环境。")
 	}
@@ -215,7 +212,7 @@ func (s *Server) synchronizeEnvironment() error {
 	s.mu.Unlock()
 	message := "正在更新环境组件，外网暂时关闭"
 	if recovering {
-		message = "组件清单缺失或更新中断，正在恢复环境组件"
+		message = "组件清单缺失或更新中断，正在恢复环境组件，外网保持关闭"
 	}
 	if err := s.closeProxyGate(message); err != nil {
 		return err
@@ -227,14 +224,13 @@ func (s *Server) synchronizeEnvironment() error {
 	}
 	s.mu.Lock()
 	s.ready = false
-	s.setGuestUpdateLocked(true, "环境组件更新尚未完成，请等待结果；失败时可以重试。")
+	s.setGuestUpdateLocked(true, message+"；失败时可以重试。")
 	s.mu.Unlock()
+	s.setMessage("正在重启浏览器与编辑器组件，工作台终端保持运行…")
 	if recovering {
-		s.setMessage(message)
-	} else {
-		s.setMessage("正在重启浏览器与编辑器组件，Cage 终端保持运行…")
+		s.setMessage("正在恢复环境组件并重建清单，工作台终端保持运行…")
 	}
-	if err := s.runCage("up"); err != nil {
+	if err := s.runCage("vm-start"); err != nil {
 		return err
 	}
 	if err := s.attach(); err != nil {
@@ -253,9 +249,6 @@ func (s *Server) toolsNetworkAllowedLocked() bool {
 	return !s.closing
 }
 func (s *Server) upgradeEnvironmentTools() error {
-	if s.macosGuest != nil || s.windowsGuest != nil {
-		return s.maintainNativeComponents(true)
-	}
 	if !s.vmRunning() {
 		return errors.New("请先启动 Cage 环境。")
 	}

@@ -12,7 +12,6 @@ import (
 
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/guestos"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
 	"github.com/sylvinus/agent-vm/internal/version"
 )
@@ -39,6 +38,7 @@ type launchResponse struct {
 	ConfigPath     string             `json:"config_path,omitempty"`
 	ClientOnly     bool               `json:"client_only,omitempty"`
 	DesktopGateway bool               `json:"desktop_gateway,omitempty"`
+	SessionID      string             `json:"session_id,omitempty"`
 	URL            string             `json:"url"`
 	Controller     ControllerIdentity `json:"controller"`
 }
@@ -62,11 +62,23 @@ func (s *Server) handoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.op.TryLock() {
-		http.Error(w, "请先保存工作并停止环境，再完成更新。", http.StatusConflict)
+		http.Error(w, handoffBusyOperation, http.StatusConflict)
 		return
 	}
 	s.handoffLocked(w)
 }
+
+// Each refusal names the condition that kept the controller running. The
+// launcher reports it with stop_required; the conditions themselves are unchanged.
+const (
+	handoffBusyOperation = "后台正在执行其他操作。"
+	handoffBusyJob       = "有环境任务正在运行。"
+	handoffBusyVM        = "环境仍在运行。"
+	handoffVMUnknown     = "无法确认环境是否已停止。"
+	handoffBusyTerminal  = "仍有终端会话在运行。"
+	handoffBusyMobile    = "手机仍在使用此环境。"
+	handoffNotReady      = "后台尚未准备好交接。"
+)
 
 // handoffLocked takes ownership of the operation lock and releases it on all paths.
 func (s *Server) handoffLocked(w http.ResponseWriter) {
@@ -89,13 +101,25 @@ func (s *Server) handoffWithVMOwnerLocked(w http.ResponseWriter, permittedOwner 
 		http.Error(w, "后台正在更新，请重新打开 Cage。", http.StatusServiceUnavailable)
 		return
 	}
-	busy := s.jobs.snapshot().Running || vmBusy
-	busy = busy || s.terminals.hasLive()
-	busy = busy || len(s.mobileCLI.activeAccounts()) != 0
-	if busy || s.shutdown == nil {
+	reason := ""
+	switch {
+	case s.jobs.snapshot().Running:
+		reason = handoffBusyJob
+	case probeError != nil:
+		reason = handoffVMUnknown
+	case vmBusy:
+		reason = handoffBusyVM
+	case s.terminals.hasLive():
+		reason = handoffBusyTerminal
+	case len(s.mobileCLI.activeAccounts()) != 0:
+		reason = handoffBusyMobile
+	case s.shutdown == nil:
+		reason = handoffNotReady
+	}
+	if reason != "" {
 		s.mu.Unlock()
 		s.op.Unlock()
-		http.Error(w, "请先保存工作并停止环境，再完成更新。", http.StatusConflict)
+		http.Error(w, reason, http.StatusConflict)
 		return
 	}
 	s.closing = true
@@ -120,6 +144,45 @@ func (s *Server) handoffWithVMOwnerLocked(w http.ResponseWriter, permittedOwner 
 	go s.shutdown()
 }
 
+// handoffPreservingVMLocked retires the control service while leaving an
+// already-running guest intact so a replacement controller in the active
+// desktop session can reattach without interrupting the VM. Active jobs,
+// terminals, and mobile CLI sessions still refuse handoff.
+func (s *Server) handoffPreservingVMLocked(w http.ResponseWriter) {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		s.op.Unlock()
+		http.Error(w, "后台正在更新，请重新打开 Cage。", http.StatusServiceUnavailable)
+		return
+	}
+	reason := ""
+	switch {
+	case s.jobs.snapshot().Running:
+		reason = handoffBusyJob
+	case s.terminals.hasLive():
+		reason = handoffBusyTerminal
+	case len(s.mobileCLI.activeAccounts()) != 0:
+		reason = handoffBusyMobile
+	case s.shutdown == nil:
+		reason = handoffNotReady
+	}
+	if reason != "" {
+		s.mu.Unlock()
+		s.op.Unlock()
+		http.Error(w, reason, http.StatusConflict)
+		return
+	}
+	s.closing = true
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", "18")
+	_, _ = w.Write([]byte("{\"stopping\":true}\n"))
+	_ = http.NewResponseController(w).Flush()
+	s.op.Unlock()
+	go s.shutdown()
+}
+
 func controllerHasVM(profile string) bool {
 	running, err := controllerVMState(profile)
 	return err != nil || running
@@ -131,26 +194,10 @@ func controllerVMState(profile string) (bool, error) {
 	return len(owners) != 0, err
 }
 
+// Upper bound for one probe of the environment's running state.
+const vmProbeTimeout = 15 * time.Second
+
 func controllerVMOwners(profile string) ([]string, error) {
-	binding, err := guestos.LoadWindowsProfile(profile)
-	if err != nil {
-		return nil, err
-	}
-	if binding != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		state, err := guestos.WindowsVMResources(ctx, profile, 0, 0)
-		if err != nil {
-			return nil, err
-		}
-		if state.State == "" {
-			return nil, errors.New("无法确认已绑定 Windows 客机的运行状态，现有环境保持不变")
-		}
-		if state.State == "Off" || state.State == "Saved" {
-			return nil, nil
-		}
-		return []string{fmt.Sprintf("windows/%s/%s", binding.VMID, state.State)}, nil
-	}
 	if containerenv.Configured(profile) {
 		environment, err := containerenv.Load(profile)
 		if err != nil {

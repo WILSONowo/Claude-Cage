@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +40,19 @@ func (s *Server) connectProject(path string, add bool) (string, error) {
 	}
 	if err = s.ensureProjectShare(path); err != nil {
 		return "", err
+	}
+	if !add {
+		folders, err := s.projectFolders(path)
+		if err != nil {
+			return "", err
+		}
+		for _, folder := range folders {
+			if folder != path {
+				if err := s.ensureProjectShare(folder); err != nil {
+					return "", err
+				}
+			}
+		}
 	}
 	if add {
 		if err = s.rememberSharedProject(path); err != nil {
@@ -74,40 +89,11 @@ func (s *Server) openProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	workspace, err := s.connectProject(input.Workspace, input.Add)
-	if errors.Is(err, errMacOSProjectApproval) {
-		path, pathErr := validateWorkspace(input.Workspace, s.profile)
-		if pathErr == nil {
-			s.mu.Lock()
-			share := s.projectShares[path]
-			grant := ""
-			if share != nil {
-				grant = share.approval
-			}
-			s.mu.Unlock()
-			if grant != "" {
-				// Only an explicit project open should restore the approval app;
-				// background probes and frame polling must not take guest focus.
-				ctx, cancel := context.WithTimeout(s.operationContext(), 5*time.Second)
-				_, openErr := s.guestControl(ctx, "/usr/bin/open -a /Applications/CageProjectAccess.app", "macos-project-approval")
-				cancel()
-				if openErr != nil {
-					w.Header().Set("X-Cage-Recovery", "project-approval")
-					requestError(w, errors.New("未能显示客机项目授权窗口，请重试"))
-					return
-				}
-				jsonReply(w, map[string]string{"workspace": path, "approval": grant})
-				return
-			}
-		}
-	}
 	if err != nil {
-		var failure *projectShareError
-		if errors.As(err, &failure) && failure.Recovery != "" {
-			w.Header().Set("X-Cage-Recovery", failure.Recovery)
-		}
-		requestError(w, err)
+		s.projectConnectionError(w, err)
 		return
 	}
+	activateLocal := (input.Activate || preferences.Workspace == "") && !isClientMountPath(workspace)
 	if input.Activate && isClientMountPath(workspace) {
 		s.mu.Lock()
 		if m := s.clientMounts[workspace]; m == nil || !m.live() {
@@ -117,16 +103,22 @@ func (s *Server) openProject(w http.ResponseWriter, r *http.Request) {
 		}
 		s.clientWorkspace = workspace
 		s.mu.Unlock()
-	} else if input.Activate {
+	} else if activateLocal {
 		preferences.Workspace = workspace
 		if err = writePrivate(filepath.Join(s.profile, "workbench.json"), preferences); err != nil {
 			requestError(w, err)
 			return
 		}
 		s.mu.Lock()
-		s.clientWorkspace = ""
+		if input.Activate {
+			s.clientWorkspace = ""
+		}
 		s.preferences.Workspace = workspace
 		s.mu.Unlock()
+	}
+	if input.Activate || activateLocal {
+		// Only plugins taking ${PROJECT_DIR}, in the background.
+		s.restartProjectPlugins()
 	}
 	jsonReply(w, map[string]string{"workspace": workspace})
 }
@@ -139,15 +131,12 @@ type projectTransport struct {
 func (p projectTransport) Close() error { _ = p.ReadCloser.Close(); return p.WriteCloser.Close() }
 
 type projectShare struct {
-	cmd            *exec.Cmd
-	transport      projectTransport
-	done           chan struct{}
-	once           sync.Once
-	detach         func()
-	approval       string
-	approvalTimer  *time.Timer
-	windowsProject *windowsProjectBinding
-	stderr         *fileControlStderr
+	cmd       *exec.Cmd
+	transport projectTransport
+	done      chan struct{}
+	once      sync.Once
+	detach    func()
+	stderr    *fileControlStderr
 }
 
 func (p *projectShare) stop() {
@@ -162,9 +151,6 @@ func (p *projectShare) stop() {
 }
 
 func (p *projectShare) close() {
-	if p.approvalTimer != nil {
-		p.approvalTimer.Stop()
-	}
 	p.stop()
 	if p.done != nil {
 		<-p.done
@@ -174,9 +160,8 @@ func (p *projectShare) close() {
 	}
 }
 
-// The local SFTP server owns the host authorization boundary for both macOS
-// and Linux mounts. The remote shell receives only that directory's byte stream.
-func startProjectTransport(cmd *exec.Cmd, path string) (*projectShare, error) {
+// The local SFTP server owns the host authorization boundary for project mounts. The remote shell receives only that directory's byte stream.
+func startProjectTransport(cmd *exec.Cmd, path string, owner *reversesshfs.Owner) (*projectShare, error) {
 	identity, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -197,7 +182,7 @@ func startProjectTransport(cmd *exec.Cmd, path string) (*projectShare, error) {
 	}
 	go func() {
 		defer close(share.done)
-		_ = reversesshfs.ServeConfinedPinned(share.transport, path, false, nil, identity)
+		_ = reversesshfs.ServeConfinedPinned(share.transport, path, false, nil, identity, owner)
 		share.stop()
 		_ = cmd.Wait()
 	}()
@@ -225,12 +210,6 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 		}
 		s.setProjectError(path, returned)
 	}()
-	if s.windowsGuest != nil {
-		return s.ensureWindowsProjectShare(path)
-	}
-	if s.macosGuest != nil {
-		return s.ensureMacOSProjectShare(path)
-	}
 	if path == s.environmentDir() {
 		return nil
 	}
@@ -251,9 +230,12 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	quoted := shellescape.Quote(guestPath(path))
 	// Stale FUSE mounts can remain after a control-service restart. Only reconnect
 	// this explicitly authorized path, without changing other projects' mounts.
-	if _, err = s.guest(ctx, "if mountpoint -q "+quoted+"; then fusermount3 -uz "+quoted+"; fi; sudo mkdir -p "+quoted+" && sudo chown \"$(id -u):$(id -g)\" "+quoted); err != nil {
+	prepared, err := s.guest(ctx, prepareProjectMountCommand(quoted))
+	if err != nil {
 		return errors.New("无法在 Cage 中准备项目目录")
 	}
+	// 挂载与 SFTP 服务使用同一组客机 UID/GID：客机工具把文件 chown 给自己时，宿主视为属主不变。
+	owner := parseGuestOwner(prepared)
 	probe, err := os.CreateTemp(path, ".cage-mount-probe-*")
 	if err != nil {
 		return fmt.Errorf("无法验证项目目录的读写权限：%w", err)
@@ -272,9 +254,9 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	s.mu.Lock()
 	cache := s.preferences.ProjectFileCache
 	s.mu.Unlock()
-	script := "exec sshfs " + shellescape.Quote(":"+filepath.ToSlash(path)) + " " + quoted + " -o " + projectShareOptions(cache)
+	script := "exec sshfs " + shellescape.Quote(":"+filepath.ToSlash(path)) + " " + quoted + " -o " + projectShareOptions(owner, cache)
 	cmd := s.sshCommand(s.lifetimeContext(), "-T", s.sshTarget(), "--", script)
-	share, err := startProjectTransport(cmd, path)
+	share, err := startProjectTransport(cmd, path, owner)
 	if err != nil {
 		return err
 	}
@@ -305,19 +287,53 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 // already knows about a shared file before asking the host again.
 const projectFileCacheSeconds = 20
 
+// prepareProjectMountCommand clears any live or stale FUSE mount at quoted
+// before creating the mount directory. mountpoint -q calls stat(2) and fails
+// with ENOTCONN/EIO on a stale FUSE mount, so inspect /proc/self/mountinfo
+// first via findmnt --nocanonicalize and fall back to sudo umount -l when
+// fusermount3 cannot detach the stale entry.
+func prepareProjectMountCommand(quoted string) string {
+	mounted := "findmnt -rn --nocanonicalize --mountpoint " + quoted + " >/dev/null 2>&1"
+	return "if " + mounted + " || mountpoint -q -- " + quoted + " 2>/dev/null; then " +
+		"fusermount3 -uz " + quoted + " 2>/dev/null || sudo -n umount -l -- " + quoted + " 2>/dev/null || ! " + mounted + "; " +
+		"fi && sudo mkdir -p -- " + quoted + " && sudo chown \"$(id -u):$(id -g)\" -- " + quoted + " && id -u && id -g"
+}
+
+// parseGuestOwner 从 prepareProjectMountCommand 的输出末尾读出客机用户的 UID 与 GID，读不出时返回 nil。
+func parseGuestOwner(output []byte) *reversesshfs.Owner {
+	fields := strings.Fields(string(output))
+	if len(fields) < 2 {
+		return nil
+	}
+	uid, err := strconv.ParseUint(fields[len(fields)-2], 10, 32)
+	if err != nil {
+		return nil
+	}
+	gid, err := strconv.ParseUint(fields[len(fields)-1], 10, 32)
+	if err != nil {
+		return nil
+	}
+	return &reversesshfs.Owner{UID: uint32(uid), GID: uint32(gid)}
+}
+
 // projectShareOptions are the sshfs options of a project folder in a Linux
 // guest. Every lookup and attribute read is otherwise a round trip to the
 // host, and tools repeat them constantly: a status check of a repository
-// asks about each of its files. With the cache the guest kernel keeps names
+// asks about each of its files and probes missing files such as .gitignore in
+// every folder. With the cache the guest kernel keeps names, negative lookups
 // and attributes for projectFileCacheSeconds, so a file the host changes,
 // deletes or extends can show as it was for that long; directory listings
 // are always read from the host. The cache is the kernel's rather than
 // sshfs's own because only the kernel's can be dropped on request
 // (refreshProjectFiles).
-func projectShareOptions(cache bool) string {
-	options := `slave,allow_other,cache=no,nodev,nosuid,uid="$(id -u)",gid="$(id -g)"`
+func projectShareOptions(owner *reversesshfs.Owner, cache bool) string {
+	ids := `uid="$(id -u)",gid="$(id -g)"`
+	if owner != nil {
+		ids = fmt.Sprintf("uid=%d,gid=%d", owner.UID, owner.GID)
+	}
+	options := `slave,allow_other,cache=no,nodev,nosuid,` + ids
 	if cache {
-		options += fmt.Sprintf(",entry_timeout=%d,attr_timeout=%d", projectFileCacheSeconds, projectFileCacheSeconds)
+		options += fmt.Sprintf(",entry_timeout=%d,attr_timeout=%d,negative_timeout=%d", projectFileCacheSeconds, projectFileCacheSeconds, projectFileCacheSeconds)
 	}
 	return options
 }
@@ -326,10 +342,6 @@ func projectShareOptions(cache bool) string {
 // files, so that changes made on the host are visible at once. A file some
 // process holds open keeps its cached attributes until they expire.
 func (s *Server) refreshProjectFiles(w http.ResponseWriter, r *http.Request) {
-	if s.windowsGuest != nil || s.macosGuest != nil {
-		http.Error(w, "此环境的项目文件始终直接读取，无需刷新", 409)
-		return
-	}
 	s.mu.Lock()
 	ready, closing := s.ready, s.closing
 	s.mu.Unlock()
@@ -348,7 +360,8 @@ func (s *Server) refreshProjectFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 type sharedProjects struct {
-	Paths []string `json:"paths"`
+	Paths  []string       `json:"paths"`
+	Groups []projectGroup `json:"groups,omitempty"`
 }
 
 type projectShareError struct {
@@ -467,11 +480,32 @@ func (s *Server) restoreProjectShares() {
 		}
 	}
 	var failures []projectShareError
+	firstRestored := ""
 	for _, path := range saved.Paths {
 		if err := s.ensureProjectShare(path); err != nil {
 			failures = append(failures, projectShareFailure(path, err))
-		} else if err := s.rememberSharedProject(path); err != nil {
-			failures = append(failures, projectShareError{Path: path, Message: "项目已连接，但未能保存项目记录：" + err.Error()})
+		} else {
+			if firstRestored == "" {
+				firstRestored = path
+			}
+			if err := s.rememberSharedProject(path); err != nil {
+				failures = append(failures, projectShareError{Path: path, Message: "项目已连接，但未能保存项目记录：" + err.Error()})
+			}
+		}
+	}
+	if current == "" && firstRestored != "" {
+		s.mu.Lock()
+		next := s.preferences
+		s.mu.Unlock()
+		if next.Workspace == "" {
+			next.Workspace = firstRestored
+			if err := writePrivate(filepath.Join(s.profile, "workbench.json"), next); err == nil {
+				s.mu.Lock()
+				if s.preferences.Workspace == "" {
+					s.preferences.Workspace = firstRestored
+				}
+				s.mu.Unlock()
+			}
 		}
 	}
 	s.mu.Lock()

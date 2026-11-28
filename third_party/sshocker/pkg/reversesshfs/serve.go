@@ -18,35 +18,38 @@ var ErrPinnedRootMismatch = errors.New("project root identity changed")
 // ServeConfined serves only localPath over an already secured transport. It uses
 // the same root and metadata protections as builtin reverse-sshfs mounts.
 func ServeConfined(transport io.ReadWriteCloser, localPath string, readonly bool, readonlyNames []string) error {
-	server, root, err := newRootedServer(transport, localPath, readonly, readonlyNames)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	defer server.Close()
-	return server.Serve()
+	return serveConfined(transport, localPath, readonly, readonlyNames, nil, nil)
 }
 
-// ServeConfinedPinned serves localPath only when both directories opened for
-// the request — os.Root and the rootedSys handle — are the same file as
-// identity. Those two opens can race a directory replacement. The comparison
-// happens before Serve reads an SFTP handshake or request. Handler behavior is
-// otherwise unchanged.
-func ServeConfinedPinned(transport io.ReadWriteCloser, localPath string, readonly bool, readonlyNames []string, identity os.FileInfo) error {
+// Owner is the UID and GID that sshfs presents to the guest.
+type Owner struct{ UID, GID uint32 }
+
+// ServeConfinedAs presents files as owner on the guest.
+func ServeConfinedAs(transport io.ReadWriteCloser, localPath string, owner Owner, readonly bool, readonlyNames []string) error {
+	return serveConfined(transport, localPath, readonly, readonlyNames, nil, &owner)
+}
+
+// ServeConfinedPinned verifies both opened directory handles before serving requests.
+func ServeConfinedPinned(transport io.ReadWriteCloser, localPath string, readonly bool, readonlyNames []string, identity os.FileInfo, owner *Owner) error {
 	if identity == nil {
 		return os.ErrInvalid
 	}
+	return serveConfined(transport, localPath, readonly, readonlyNames, identity, owner)
+}
+
+func serveConfined(transport io.ReadWriteCloser, localPath string, readonly bool, readonlyNames []string, identity os.FileInfo, owner *Owner) error {
 	server, root, err := newRootedServer(transport, localPath, readonly, readonlyNames)
 	if err != nil {
 		return err
 	}
-	if !root.sameOpenedRoot(identity) {
-		_ = server.Close()
-		_ = root.Close()
-		return ErrPinnedRootMismatch
-	}
 	defer root.Close()
 	defer server.Close()
+	if identity != nil && !root.sameOpenedRoot(identity) {
+		return ErrPinnedRootMismatch
+	}
+	if owner != nil {
+		root.presentAs(*owner)
+	}
 	return server.Serve()
 }
 

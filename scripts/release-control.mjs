@@ -4,15 +4,16 @@ import { createReadStream } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { compareVersions, nextVersion, parseVersion, versionFiles } from './release-version.mjs';
 import { prepareReleaseAssets } from './prepare-release-assets.mjs';
+import { isMainModule } from './is-main-module.mjs';
 
-export const versionPaths = ['VERSION', 'ui/package.json', 'ui/package-lock.json', 'www/package.json', 'www/package-lock.json'];
+export const versionPaths = ['VERSION', 'package.json', 'ui/package.json', 'ui/package-lock.json', 'www/package.json', 'www/package-lock.json'];
 const repoRoot = fileURLToPath(new URL('../', import.meta.url));
 const shaPattern = /^[0-9a-f]{40}$/;
-const platforms = ['macos', 'windows', 'linux'];
+const platforms = ['macos', 'macos-intel', 'windows', 'linux'];
 
 function checkContext(context) {
   if (context.repository !== 'Lee-xeo/Claude-Cage' || !shaPattern.test(context.sourceSha) || !/^\d+$/.test(context.runId) || context.defaultBranch !== 'main') {
@@ -81,7 +82,7 @@ export async function verifyCandidate(api, context, expected) {
   const diff = await api('GET', `${base}/compare/${context.sourceSha}...${context.commitSha}`);
   if (diff.status !== 'ahead' || diff.ahead_by !== 1 || diff.files?.length !== versionPaths.length ||
       diff.files.some(file => file.status !== 'modified' || !versionPaths.includes(file.filename))) {
-    throw new Error('Release candidate must change only the five application version files.');
+    throw new Error('Release candidate must change only the application version files.');
   }
   for (const [path, content] of expected) {
     const file = await api('GET', `${base}/contents/${path}?ref=${context.commitSha}`);
@@ -154,8 +155,8 @@ export async function assembleRelease({ directory, output, version, commitSha, a
     }
   }
   const result = await assemble({ inputs: platforms.map(platform => join(directory, platform)), output });
-  const required = [`Cage-${version}-macos-arm64.dmg`, `Cage-${version}-windows-amd64-setup.exe`, `Cage-${version}-linux-amd64.deb`];
-  if (result.version !== version || required.some(name => !result.assets.includes(name))) throw new Error('All three verified platform installers are required.');
+  const required = [`Cage-${version}-macos-arm64.dmg`, `Cage-${version}-macos-amd64.dmg`, `Cage-${version}-windows-amd64-setup.exe`, `Cage-${version}-linux-amd64.deb`];
+  if (result.version !== version || required.some(name => !result.assets.includes(name))) throw new Error('All four verified platform installers are required.');
   return result;
 }
 
@@ -219,7 +220,7 @@ export async function publishRelease({ api, upload, promote, root, files, ...con
     release = await api('POST', `${base}/releases`, {
       tag_name: `v${context.version}`, target_commitish: context.commitSha,
       name: `Cage ${context.version}`, draft: true, prerelease: context.version.includes('-'),
-      body: `${marker(context)}\n\n${notes.body || ''}${customNotes ? '' : `\n\nThree platform builds, package verification and automated checks completed for ${context.commitSha}. Hardware virtualization and real Claude account acceptance are separate checks; see the platform guides.`}`,
+      body: `${marker(context)}\n\n${notes.body || ''}${customNotes ? '' : `\n\nPlatform builds (Apple Silicon and Intel macOS, Windows, Linux), package verification and automated checks completed for ${context.commitSha}. Hardware virtualization and real Claude account acceptance are separate checks; see the platform guides.`}`,
     });
   }
   const assets = await api('GET', `${base}/releases/${release.id}/assets?per_page=100`);
@@ -302,6 +303,6 @@ async function main() {
   } else throw new Error('Usage: release-control.mjs prepare|publish (explicit release workflow only).');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isMainModule(import.meta.url)) {
   main().catch(error => { console.error(error.message); process.exitCode = 1; });
 }

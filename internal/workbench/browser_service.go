@@ -5,9 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
-	"path/filepath"
+	"net/url"
 	"strings"
 	"time"
 
@@ -36,14 +37,18 @@ type browserCookieInput struct {
 }
 
 type browserInput struct {
-	Cookie         *browserCookieInput `json:"cookie,omitempty"`
-	CookieKeys     []string            `json:"cookieKeys,omitempty"`
 	Incognito      bool                `json:"incognito,omitempty"`
 	Enabled        *bool               `json:"enabled,omitempty"`
 	CookieKey      string              `json:"cookieKey,omitempty"`
+	CookieKeys     []string            `json:"cookieKeys,omitempty"`
+	Cookie         *browserCookieInput `json:"cookie,omitempty"`
 	Scope          string              `json:"scope,omitempty"`
 	Query          string              `json:"query,omitempty"`
 	Page           int                 `json:"page,omitempty"`
+	Limit          int                 `json:"limit,omitempty"`
+	Range          string              `json:"range,omitempty"`
+	StartTime      float64             `json:"startTime,omitempty"`
+	EndTime        float64             `json:"endTime,omitempty"`
 	Left           string              `json:"left,omitempty"`
 	Right          string              `json:"right,omitempty"`
 	ID             string              `json:"id"`
@@ -100,9 +105,6 @@ func (s *Server) browserClient() *browserClient {
 }
 
 func (s *Server) guestAPI(ctx context.Context, token, method, path string, body []byte) ([]byte, error) {
-	if s.macosGuest != nil || s.windowsGuest != nil {
-		return s.nativeBrowserAPI(ctx, method, path, body)
-	}
 	return s.browserClient().request(ctx, token, method, path, body)
 }
 
@@ -123,11 +125,6 @@ func (s *Server) browserAction(ctx context.Context, action string, input *browse
 	var body []byte
 	if input != nil {
 		method = http.MethodPost
-		if action == "download-retry" && (s.macosGuest != nil || s.windowsGuest != nil) {
-			if handled, err := s.retryNativeDownload(input.ID); handled {
-				return []byte(`{"ok":true}`), err
-			}
-		}
 		if action == "cookies" && (input.ID == "" ||
 			(input.Mode != "list" && input.Mode != "details" && input.Mode != "delete" && input.Mode != "delete-selected" && input.Mode != "clear" && input.Mode != "set") ||
 			(input.Scope != "site" && input.Scope != "all") || len(input.Query) > 800 || input.Page < 0 ||
@@ -151,6 +148,26 @@ func (s *Server) browserAction(ctx context.Context, action string, input *browse
 				}
 			}
 		}
+		if action == "history" {
+			if err := validBrowserHistory(input); err != nil {
+				return nil, browserInputError{err}
+			}
+		}
+		if action == "cookies" && input.Mode == "set" {
+			if err := validBrowserCookie(input.Cookie); err != nil {
+				return nil, browserInputError{err}
+			}
+		}
+		if action == "cookies" && input.Mode == "delete-selected" {
+			if len(input.CookieKeys) == 0 {
+				return nil, browserInputError{errors.New("请选择要删除的 Cookie")}
+			}
+			for _, key := range input.CookieKeys {
+				if !validCookieKey(key) {
+					return nil, browserInputError{errors.New("所选 Cookie 无效")}
+				}
+			}
+		}
 		if (action == "copy-context" || action == "copy" || action == "cut") && (input.ID == "" || !validInputToken(input.Context)) {
 			return nil, browserInputError{errors.New("复制操作或目标标签无效")}
 		}
@@ -158,9 +175,8 @@ func (s *Server) browserAction(ctx context.Context, action string, input *browse
 			return nil, browserInputError{errors.New("画面像素密度无效")}
 		}
 		if action == "wheel" {
-			// Only the Linux guest's controller scrolls a page by a distance.
-			// The native displays take it inside their own display stream.
-			if s.macosGuest != nil || s.windowsGuest != nil || !validWheel(input) {
+			// The guest's controller scrolls a page by a distance.
+			if !validWheel(input) {
 				return nil, browserInputError{errors.New("滚动位置或距离无效")}
 			}
 			body, _ := json.Marshal(map[string]int{"x": input.X, "y": input.Y, "deltaX": input.DeltaX, "deltaY": input.DeltaY})
@@ -205,20 +221,6 @@ func (s *Server) browserAction(ctx context.Context, action string, input *browse
 				return nil, browserInputError{err}
 			}
 			input.Workspace = guestPath(workspace)
-			if s.macosGuest != nil {
-				if isClientMountPath(workspace) {
-					return nil, browserInputError{errors.New("请先打开并授权本机项目")}
-				}
-				input.Workspace = filepath.Base(macOSProjectPath(s.macosGuest.User, workspace))
-			} else if s.windowsGuest != nil {
-				project, err := s.windowsProjectForHost(workspace)
-				if err != nil {
-					return nil, browserInputError{err}
-				}
-				input.Workspace = project.Path
-				input.ProjectID = project.ID
-				input.ProjectGrant = project.Grant
-			}
 		}
 		body, _ = json.Marshal(input)
 	}
@@ -237,6 +239,55 @@ func (s *Server) browserAction(ctx context.Context, action string, input *browse
 
 func validCookieKey(key string) bool {
 	return len(key) == 64 && strings.Trim(key, "0123456789abcdef") == ""
+}
+
+func validBrowserHistory(input *browserInput) error {
+	if input == nil {
+		return errors.New("历史记录操作无效")
+	}
+	if input.Mode == "" {
+		input.Mode = "list"
+	}
+	switch input.Mode {
+	case "list":
+		input.Query = strings.TrimSpace(input.Query)
+		if len(input.Query) > 500 {
+			return errors.New("搜索词过长，请缩短后重试")
+		}
+		if input.Limit < 0 || input.Limit > 500 {
+			return errors.New("历史记录条数无效")
+		}
+		if math.IsNaN(input.StartTime) || math.IsInf(input.StartTime, 0) || input.StartTime < 0 ||
+			math.IsNaN(input.EndTime) || math.IsInf(input.EndTime, 0) || input.EndTime < 0 {
+			return errors.New("历史记录时间范围无效")
+		}
+		if input.URL != "" || input.Range != "" {
+			return errors.New("历史记录查询参数无效")
+		}
+		return nil
+	case "delete":
+		input.URL = strings.TrimSpace(input.URL)
+		parsed, err := url.Parse(input.URL)
+		if err != nil || len(input.URL) == 0 || len(input.URL) > 16384 ||
+			(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+			parsed.Hostname() == "" || parsed.User != nil ||
+			(parsed.Hostname() == "127.0.0.1" && parsed.Port() == "18080") {
+			return errors.New("历史记录地址无效")
+		}
+		return nil
+	case "clear":
+		if input.Range == "" {
+			input.Range = "all"
+		}
+		switch input.Range {
+		case "hour", "day", "week", "all":
+			return nil
+		default:
+			return errors.New("清除范围无效")
+		}
+	default:
+		return errors.New("历史记录操作无效")
+	}
 }
 
 // validBrowserCookie checks the format of a cookie to write. The guest owns
@@ -298,9 +349,6 @@ func (s *Server) subscribeBrowser(ctx context.Context) (io.ReadCloser, error) {
 	s.mu.Unlock()
 	if !ready {
 		return nil, errBrowserNotReady
-	}
-	if s.macosGuest != nil || s.windowsGuest != nil {
-		return s.subscribeNativeBrowser(ctx), nil
 	}
 	return s.browserClient().events(ctx, token)
 }

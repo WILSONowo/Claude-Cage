@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -22,19 +23,30 @@ import (
 //go:embed cli_channel.py
 var cliChannelHelper string
 
+//go:embed terminal_job.py
+var terminalJobHelper string
+
 //go:embed cli_channel.resume.md
 var cliResumePrompt string
 
 //go:embed claude_account_resume.md
 var claudeAccountResumePrompt string
 
+// Continuation instructions travel over the existing control RPC only when
+// resuming. They do not consume the Windows SSH command-line budget.
+func resumeChannelRequest(record *mobileRecord) map[string]any {
+	return map[string]any{"cli_id": record.CLIID, "connection": record.Connection, "action": "resume",
+		"resume_text": cliResumePrompt, "account_resume_text": claudeAccountResumePrompt}
+}
+
 // The helper travels once on SSH standard input and is executed from the
 // guest by digest. Command lines then stay small on every host: Windows limits
 // CreateProcessW to 32767 UTF-16 units, including the ssh.exe arguments.
 var cliChannelBundle = sync.OnceValue(func() []byte {
+	helper, _ := json.Marshal([]string{cliChannelHelper, terminalJobHelper})
 	var compressed bytes.Buffer
 	writer, _ := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
-	_, _ = writer.Write([]byte(strings.Join([]string{cliChannelHelper, cliResumePrompt, claudeAccountResumePrompt}, "\x00")))
+	_, _ = writer.Write(helper)
 	_ = writer.Close()
 	return compressed.Bytes()
 })
@@ -42,34 +54,38 @@ var cliChannelBundle = sync.OnceValue(func() []byte {
 // Exit status of the bootstrap when this helper version is not yet installed.
 const cliChannelMissing = 75
 
+// cliChannelTimeout bounds each helper install and each channel attempt. A
+// guest answers within a second or two; tests that run the helper on a loaded
+// host interpreter raise it.
+var cliChannelTimeout = 15 * time.Second
+
 func cliChannelDigest() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+cliResumePrompt+claudeAccountResumePrompt)))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+terminalJobHelper+cliResumePrompt+claudeAccountResumePrompt)))
 }
 
 // Installs the compressed helper read from standard input. The file name is
 // the version digest; the content must match the expected SHA-256.
 func cliChannelInstallCommand() string {
 	content := sha256.Sum256(cliChannelBundle())
-	script := fmt.Sprintf(`import gzip,hashlib,os,pathlib,sys,tempfile
+	script := fmt.Sprintf(`import gzip,hashlib,json,os,pathlib,sys,tempfile
 d=pathlib.Path.home()/".local/share/cage/cli-channel-code"
 d.mkdir(parents=True,exist_ok=True,mode=0o700)
 p=d/"%s.py"
 b=sys.stdin.buffer.read()
 if hashlib.sha256(b).hexdigest()!="%x":sys.exit(2)
-a=gzip.decompress(b).split(b"\0")
-for suffix,data in zip((".resume.md",".account-resume.md",".py"),(a[1],a[2],a[0])):
- q=p.with_suffix(suffix)
- if q.is_file():continue
+core,job=json.loads(gzip.decompress(b))
+for target,source in [(p.with_suffix(".terminal.py"),job),(p,core)]:
+ if target.is_file():continue
  with tempfile.NamedTemporaryFile(dir=d,delete=False) as f:
-  f.write(data)
+  f.write(source.encode())
   t=f.name
- os.replace(t,q)
+ os.replace(t,target)
 `, cliChannelDigest(), content)
 	return shellescape.QuoteCommand([]string{"python3", "-I", "-c", script})
 }
 
 func (s *Server) installCLIChannel(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, cliChannelTimeout)
 	defer cancel()
 	script := "exec /bin/bash -lc " + shellescape.Quote("exec "+cliChannelInstallCommand())
 	bundle := cliChannelBundle()
@@ -93,28 +109,58 @@ func (s *Server) installCLIChannel(ctx context.Context) error {
 	return nil
 }
 
+// Python's RFC 1924 base85 alphabet has no single quote. It fits the compressed
+// helper within Windows' command limit without expanding shell quoting.
+func cliTransport85(data []byte) string {
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+	var out strings.Builder
+	for len(data) > 0 {
+		n := min(4, len(data))
+		var value uint64
+		for i := 0; i < 4; i++ {
+			value <<= 8
+			if i < n {
+				value |= uint64(data[i])
+			}
+		}
+		var block [5]byte
+		for i := 4; i >= 0; i-- {
+			block[i] = alphabet[value%85]
+			value /= 85
+		}
+		out.Write(block[:n+1])
+		data = data[n:]
+	}
+	return out.String()
+}
+
 type terminalConversation struct {
-	NativeCCSUnverified bool         `json:"native_ccs_unverified"`
-	AccountFailure      string       `json:"account_failure"`
-	ResumePending       bool         `json:"resume_pending"`
-	NativeHistory       bool         `json:"native_history"`
-	CLIID               string       `json:"cli_id"`
-	Config              string       `json:"config"`
-	Connection          string       `json:"connection"`
-	Workspace           string       `json:"workspace"`
-	Title               string       `json:"title"`
-	UpdatedAt           float64      `json:"updated_at"`
-	Turns               []mobileTurn `json:"turns"`
-	CanSend             bool         `json:"can_send"`
-	ChannelReady        bool         `json:"channel_ready"`
-	HasHistory          bool         `json:"has_history"`
-	Running             bool         `json:"running"`
-	ClaudeDesktop       bool         `json:"claude_desktop"`
-	Active              bool         `json:"active"`
-	ConnectionNotice    string       `json:"connection_notice"`
-	HistoryTruncated    bool         `json:"history_truncated"`
-	Token               string       `json:"token"`
-	Unchanged           bool         `json:"unchanged"`
+	LoginHint           codeLoginHint `json:"login_hint"`
+	NativeCCSUnverified bool          `json:"native_ccs_unverified"`
+	AccountFailure      string        `json:"account_failure"`
+	ResumePending       bool          `json:"resume_pending"`
+	NativeHistory       bool          `json:"native_history"`
+	CLIID               string        `json:"cli_id"`
+	Config              string        `json:"config"`
+	Connection          string        `json:"connection"`
+	Workspace           string        `json:"workspace"`
+	Title               string        `json:"title"`
+	UpdatedAt           float64       `json:"updated_at"`
+	Turns               []mobileTurn  `json:"turns"`
+	CanSend             bool          `json:"can_send"`
+	ChannelReady        bool          `json:"channel_ready"`
+	HasHistory          bool          `json:"has_history"`
+	Running             bool          `json:"running"`
+	Paused              bool          `json:"paused"`
+	ExternalRunning     bool          `json:"external_running"`
+	ClaudeDesktop       bool          `json:"claude_desktop"`
+	Active              bool          `json:"active"`
+	ConnectionNotice    string        `json:"connection_notice"`
+	HistoryTruncated    bool          `json:"history_truncated"`
+	// Token identifies the guest inputs of this view; Unchanged answers a
+	// request that already held the view for that token.
+	Token     string `json:"token"`
+	Unchanged bool   `json:"unchanged"`
 }
 
 // conversationView is the last full view read for a record. Terminal monitors
@@ -138,41 +184,35 @@ os.execv(sys.executable,[sys.executable,"-I",str(p),*sys.argv[1:]])
 	return shellescape.QuoteCommand([]string{"python3", "-I", "-c", bootstrap, mode, argument})
 }
 
-func (s *Server) runCLIChannel(ctx context.Context, mode string, input any, output any) error {
+func (s *Server) runCLIChannel(parent context.Context, mode string, input any, output any) error {
 	started := time.Now()
 	epoch, ok := s.account.access()
 	if !ok {
 		return errMobileLocked
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	stop := context.AfterFunc(epoch, cancel)
-	defer func() { stop(); cancel() }()
-	if s.windowsGuest != nil {
-		return s.windowsCLIRequest(ctx, map[string]any{"action": "channel", "mode": mode, "input": input}, output)
-	}
+	baseCtx, baseCancel := context.WithCancel(parent)
+	stop := context.AfterFunc(epoch, baseCancel)
+	defer func() { stop(); baseCancel() }()
 	data, err := json.Marshal(input)
 	if err != nil {
 		return err
 	}
 	// Profile output goes to stderr; the login shell keeps the user's PATH.
-	script := "exec 3>&1 1>&2; exec /bin/bash -lc " + shellescape.Quote("exec 1>&3 3>&-; exec "+s.cliHelperCommand(mode, "-"))
+	script := "exec 3>&1 1>&2; exec /bin/bash -lc " + shellescape.Quote("exec 1>&3 3>&-; exec "+cliChannelCommand(mode, "-"))
 	var result bytes.Buffer
 	var stderr fileControlStderr
 	exit := -1
 	transportLost := false
 	sent := false
+	var lastCtxErr error
 	for attempt := 0; ; attempt++ {
+		ctx, cancel := context.WithTimeout(baseCtx, cliChannelTimeout)
 		result, stderr = bytes.Buffer{}, fileControlStderr{}
 		exit, transportLost, sent = -1, false, false
 		// Session views and discovery run every few seconds for each terminal.
 		// The shared control connection avoids an SSH session and the user's
 		// shell startup per call; a request that was never sent uses its own.
-		var reply guestSessionReply
-		var usedShared bool
-		var runErr error
-		if s.macosGuest == nil {
-			reply, usedShared, runErr = s.controlSession.runInput(ctx, s.lifetimeContext(), s.guestSessionCommand, script, data, 4<<20)
-		}
+		reply, usedShared, runErr := s.controlSession.runInput(ctx, s.lifetimeContext(), s.guestSessionCommand, script, data, 4<<20)
 		sent = usedShared
 		if sent {
 			result.Write(reply.stdout)
@@ -198,18 +238,20 @@ func (s *Server) runCLIChannel(ctx context.Context, mode string, input any, outp
 				transportLost = exit == 255
 			}
 		}
+		lastCtxErr = ctx.Err()
+		cancel()
 		// A fresh or rebuilt guest lacks this helper version: install it once.
-		if attempt > 0 || err == nil || exit != cliChannelMissing || s.macosGuest != nil {
+		if attempt > 0 || err == nil || exit != cliChannelMissing {
 			break
 		}
-		if err = s.installCLIChannel(ctx); err != nil {
+		if err = s.installCLIChannel(baseCtx); err != nil {
 			return err
 		}
 	}
 	if err != nil || json.Unmarshal(result.Bytes(), output) != nil {
 		failure := "guest_response"
 		message := "电脑未能读取会话状态，聊天记录已保留。"
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(lastCtxErr, context.DeadlineExceeded) {
 			failure, message = "timeout", "电脑读取运行环境超时，暂时无法获取会话状态。"
 		} else if err != nil {
 			failure = "guest_command"
@@ -219,7 +261,7 @@ func (s *Server) runCLIChannel(ctx context.Context, mode string, input any, outp
 		}
 		// Record transport and protocol evidence without terminal output,
 		// prompts, account paths or raw SSH/Python error messages.
-		_ = diagnostics.New(s.profile).Record("warn", "cli-channel", fmt.Sprintf("operation=%s failure=%s exit=%d elapsed_ms=%d context=%v output_bytes=%d stderr_bytes=%d shared=%t", mode, failure, exit, time.Since(started).Milliseconds(), ctx.Err(), result.Len(), len(stderr.data), sent))
+		_ = diagnostics.New(s.profile).Record("warn", "cli-channel", fmt.Sprintf("operation=%s failure=%s exit=%d elapsed_ms=%d context=%v output_bytes=%d stderr_bytes=%d shared=%t", mode, failure, exit, time.Since(started).Milliseconds(), lastCtxErr, result.Len(), len(stderr.data), sent))
 		return errors.New(message)
 	}
 	return nil
@@ -243,16 +285,16 @@ func (s *Server) discoverTerminalConversationsCached(ctx context.Context, paths 
 	return s.discoverConversations(ctx, paths, true)
 }
 
-func matchDiscoveredAccount(list claudeAccountList, guestConfig string, windows bool) (claudeSelection, string) {
+func matchDiscoveredAccount(list claudeAccountList, guestConfig string) (claudeSelection, string) {
 	config := strings.TrimSuffix(strings.ReplaceAll(guestConfig, "\\", "/"), "/")
 	for _, account := range list.Accounts {
 		if account.guestID() == "default" {
-			if strings.HasSuffix(config, "/.claude") || windows && strings.HasSuffix(strings.ToLower(config), "/accounts/default/config") {
+			if strings.HasSuffix(config, "/.claude") {
 				return claudeSelection{ID: account.ID, GuestID: "default", Subject: claudeIdentityHash(account.Email, account.Organization)}, account.Label
 			}
 			continue
 		}
-		if strings.Contains(config, "/claude-accounts/"+account.guestID()+"/") || windows && strings.HasSuffix(strings.ToLower(config), "/accounts/"+account.guestID()+"/config") {
+		if strings.Contains(config, "/claude-accounts/"+account.guestID()+"/") {
 			return claudeSelection{ID: account.ID, GuestID: account.guestID(), Subject: claudeIdentityHash(account.Email, account.Organization)}, account.Label
 		}
 	}
@@ -287,14 +329,7 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 	}
 	workspaces := make(map[string]string, len(paths))
 	for _, path := range paths {
-		if s.windowsGuest != nil {
-			binding, err := s.windowsProjectForHost(path)
-			if err == nil {
-				workspaces[binding.Path] = path
-			}
-		} else {
-			workspaces[s.cliWorkspace(path)] = path
-		}
+		workspaces[guestPath(path)] = path
 	}
 	request := map[string]any{"accounts": accounts, "workspaces": workspaces}
 	keyData, _ := json.Marshal(request)
@@ -335,7 +370,7 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 	for _, item := range found {
 		var workspace, matched string
 		for guest, path := range workspaces {
-			if cliWorkspaceWithin(item.Workspace, guest, s.windowsGuest != nil) && len(guest) > len(matched) {
+			if cliWorkspaceWithin(item.Workspace, guest) && len(guest) > len(matched) {
 				workspace, matched = path, guest
 			}
 		}
@@ -352,31 +387,52 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 		if record != nil && !record.Terminal {
 			continue
 		}
-		if record == nil {
+		newRecord := record == nil
+		if newRecord {
 			record = &mobileRecord{mobileSession: mobileSession{mobileSummary: mobileSummary{ID: uuid.NewString(), Workspace: workspace}, Turns: []mobileTurn{}}, CLIID: item.CLIID, Terminal: true, Resume: true}
 			record.Generation = m.epochLocked()
-			record.Account, record.AccountLabel = matchDiscoveredAccount(list, item.Config, s.windowsGuest != nil)
-		} else if record.Launcher == "" && record.Account.ID == "" && item.Config != "" {
-			record.Account, record.AccountLabel = matchDiscoveredAccount(list, item.Config, s.windowsGuest != nil)
 		}
-		if a := list.find(record.Account.ID); a != nil {
-			record.AccountLabel = a.Label
+		// Discovery updates scalar metadata only. Keep the live record and
+		// its existing transcript intact until a changed record is durable.
+		next := *record
+		if newRecord || (next.Launcher == "" && next.Account.ID == "" && item.Config != "") {
+			next.Account, next.AccountLabel = matchDiscoveredAccount(list, item.Config)
 		}
-		record.Workspace = workspace
-		record.Active = item.Active
-		record.Title, record.GuestConfig, record.Connection = item.Title, item.Config, item.Connection
-		record.GuestWorkspace = item.Workspace
-		if item.Connection != "" {
-			if terminal := s.terminals.forConversation(item.Connection); terminal != nil {
-				record.TerminalID = terminal.id
-				terminal.mu.Lock()
-				terminal.sharedID = record.ID
-				terminal.mu.Unlock()
+		if a := list.find(next.Account.ID); a != nil {
+			next.AccountLabel = a.Label
+		}
+		next.Workspace = workspace
+		if next.Paused != item.Paused {
+			next.Paused = item.Paused
+			next.Revision++
+		}
+		next.Active = item.Active
+		next.Title, next.GuestConfig, next.Connection = item.Title, item.Config, item.Connection
+		next.GuestWorkspace = item.Workspace
+		var terminal *terminalSession
+		if item.ExternalRunning {
+			next.TerminalID = ""
+		} else if item.Connection != "" {
+			terminal = s.terminals.forConversation(item.Connection)
+			if terminal != nil {
+				next.TerminalID = terminal.id
 			}
 		}
-		record.UpdatedAt = time.UnixMilli(int64(item.UpdatedAt * 1000)).UTC()
-		if err := writePrivate(mobileRecordPath(s.profile, record.ID), record); err != nil {
-			return err
+		next.UpdatedAt = time.UnixMilli(int64(item.UpdatedAt * 1000)).UTC()
+		if newRecord || !reflect.DeepEqual(record, &next) {
+			if err := writePrivate(mobileRecordPath(s.profile, next.ID), &next); err != nil {
+				return err
+			}
+			if item.ExternalRunning && record.TerminalID != "" {
+				s.detachManualConversation(record)
+			}
+			*record = next
+		}
+		if terminal != nil {
+			terminal.mu.Lock()
+			terminal.sharedID = record.ID
+			terminal.paused = next.Paused
+			terminal.mu.Unlock()
 		}
 		m.catalog[record.ID] = record.summary()
 		running[record.ID] = running[record.ID] || item.Running
@@ -390,6 +446,26 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 }
 
 func (s *Server) terminalConversationView(ctx context.Context, id string) (mobileSession, error) {
+	return s.readTerminalConversation(ctx, id, nil)
+}
+
+// A hand-started CLI may reuse the transcript after the managed job exits.
+// Its old tab is now the user's shell and must not be treated as its owner.
+func (s *Server) detachManualConversation(record *mobileRecord) {
+	if terminal := s.terminals.get(record.TerminalID); terminal != nil {
+		terminal.mu.Lock()
+		if terminal.sharedID == record.ID {
+			terminal.conversationEnded = true
+			terminal.paused = false
+			terminal.sharedID = ""
+			terminal.connectionID = ""
+		}
+		terminal.mu.Unlock()
+	}
+	record.TerminalID = ""
+}
+
+func (s *Server) readTerminalConversation(ctx context.Context, id string, observation *codeLoginObservation) (mobileSession, error) {
 	s.conversationMu.Lock()
 	defer s.conversationMu.Unlock()
 	m := &s.mobileCLI
@@ -399,10 +475,11 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 	if err != nil {
 		return mobileSession{}, err
 	}
+	sampledCLI, sampledConnection := record.CLIID, record.Connection
 	var current terminalConversation
 	input := map[string]any{"cli_id": record.CLIID, "config": record.GuestConfig, "connection": record.Connection, "account": record.Account.GuestID}
-	if err := s.windowsConversationInput(record, input); err != nil {
-		return mobileSession{}, err
+	if observation != nil && record.Launcher == "claude" {
+		input["login_stamp"] = observation.stamp
 	}
 	cached, known := s.conversationViews[id]
 	known = known && cached.cliID == record.CLIID && cached.connection == record.Connection && cached.config == record.GuestConfig
@@ -416,7 +493,9 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 		if !known || current.Token != cached.current.Token {
 			return mobileSession{}, errors.New("电脑未能读取会话状态，聊天记录已保留。")
 		}
+		hint := current.LoginHint
 		current = cached.current
+		current.LoginHint = hint
 	} else if current.Token != "" {
 		if s.conversationViews == nil {
 			s.conversationViews = map[string]conversationView{}
@@ -428,22 +507,21 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 			}
 		}
 		cachedView := current
+		cachedView.LoginHint = codeLoginHint{}
 		s.conversationViews[id] = conversationView{cliID: record.CLIID, connection: record.Connection, config: record.GuestConfig, current: cachedView}
 	}
-	root := s.cliWorkspace(record.Workspace)
-	if legacy := s.macOSLegacyWorkspace(record); legacy != "" {
-		root = legacy
-	}
-	if s.windowsGuest != nil {
-		root = record.GuestWorkspace
-	}
+	root := guestPath(record.Workspace)
 	if current.Workspace == "" && !current.HasHistory && record.TerminalID != "" {
 		if record.Switch != nil && record.Switch.Phase == "starting" && !current.Running {
 			if owner := s.terminals.get(record.TerminalID); owner == nil || !owner.ownsConversation() {
 				m.mu.Lock()
-				record.Switch.Phase, record.Switch.Error = "prepared", "目标账号未建立会话，请重试交接"
-				record.changed()
-				err = writePrivate(mobileRecordPath(s.profile, id), record)
+				record, err = m.record(s.profile, id)
+				if err == nil && record.CLIID == sampledCLI && record.Connection == sampledConnection &&
+					record.Switch != nil && record.Switch.Phase == "starting" {
+					record.Switch.Phase, record.Switch.Error = "prepared", "目标账号未建立会话，请重试交接"
+					record.changed()
+					err = writePrivate(mobileRecordPath(s.profile, id), record)
+				}
 				m.mu.Unlock()
 				if err != nil {
 					return mobileSession{}, err
@@ -452,13 +530,14 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 		}
 		return record.snapshot(), nil
 	}
-	if !cliWorkspaceWithin(current.Workspace, root, s.windowsGuest != nil) {
+	if !cliWorkspaceWithin(current.Workspace, root) {
 		return mobileSession{}, errors.New("终端的项目已变化，请重新读取会话列表")
 	}
 	if terminal := s.terminals.get(record.TerminalID); terminal != nil && current.Connection != "" && current.Workspace != "" {
 		terminal.mu.Lock()
 		if terminal.connectionID == current.Connection {
 			terminal.conversationEnded = !current.Running
+			terminal.paused = current.Paused
 		}
 		terminal.mu.Unlock()
 	}
@@ -473,20 +552,25 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 	if record.Deleted {
 		return mobileSession{}, os.ErrNotExist
 	}
+	// A handoff can replace the underlying CLI while its previous view is in flight.
+	if record.CLIID != sampledCLI || record.Connection != sampledConnection {
+		return record.snapshot(), nil
+	}
 	before, _ := json.Marshal(record)
+	if current.ExternalRunning {
+		s.detachManualConversation(record)
+	}
 	record.Turns = adoptedMobileTurns(record.LegacyTurns, current.Turns)
 	if record.Turns == nil {
 		record.Turns = []mobileTurn{}
 	}
 	record.Title, record.ConnectionNotice = current.Title, current.ConnectionNotice
-	if s.macOSLegacyWorkspace(record) != "" {
-		record.ConnectionNotice = strings.TrimSpace(record.ConnectionNotice + "\n" + macOSLegacyWorkspaceNotice)
-	}
 	record.CanSend, record.HistoryTruncated = &current.CanSend, current.HistoryTruncated
 	record.GuestConfig, record.Connection = current.Config, current.Connection
 	record.GuestWorkspace = current.Workspace
 	record.Resume = record.Resume || current.HasHistory
 	record.TerminalRunning = current.Running
+	record.Paused = current.Paused
 	record.Active = current.Active
 	record.AccountFailure = current.AccountFailure
 	if current.NativeHistory {
@@ -514,6 +598,10 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 		if m.catalog != nil {
 			m.catalog[id] = record.summary()
 		}
+	}
+	if observation != nil {
+		observation.current = current.LoginHint
+		observation.connection = current.Connection
 	}
 	return record.snapshot(), nil
 }
@@ -558,9 +646,6 @@ func (s *Server) terminalConversationAction(ctx context.Context, id string, inpu
 		return mobileSession{}, errors.New("此会话已归档，请先撤销归档")
 	}
 	input["cli_id"], input["connection"] = record.CLIID, record.Connection
-	if err := s.windowsConversationInput(record, input); err != nil {
-		return mobileSession{}, err
-	}
 	var response struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
@@ -597,7 +682,11 @@ func (s *Server) terminalConversationAction(ctx context.Context, id string, inpu
 	return s.terminalConversationView(ctx, id)
 }
 
-func (s *Server) prepareTerminalConversation(workspace string, selection claudeSelection, existing string) (string, *mobileRecord, error) {
+func (s *Server) prepareTerminalConversation(workspace string, selection claudeSelection, existing string, autoHandoff *bool) (string, *mobileRecord, error) {
+	directories, err := s.projectAdditionalDirectories(workspace)
+	if err != nil {
+		return "", nil, err
+	}
 	s.mu.Lock()
 	launcher := claudeTerminalCommand(s.preferences)
 	s.mu.Unlock()
@@ -607,10 +696,8 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if loadErr != nil {
 		return "", nil, loadErr
 	}
-	if s.windowsGuest == nil && s.macosGuest == nil {
-		if err := s.installCLIChannel(s.lifetimeContext()); err != nil {
-			return "", nil, err
-		}
+	if err := s.installCLIChannel(s.lifetimeContext()); err != nil {
+		return "", nil, err
 	}
 	m := &s.mobileCLI
 	id := existing
@@ -626,10 +713,6 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if err != nil {
 		return "", nil, err
 	}
-	legacyWorkspace := ""
-	if existing != "" {
-		legacyWorkspace = s.macOSLegacyWorkspace(record)
-	}
 	if selection.ID == "" && selection.Subject == "" {
 		selection.GuestID = ""
 	}
@@ -640,16 +723,29 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	record.Terminal, record.Account, record.Launcher = true, selection, launcher
 	if record.SwitchPolicy == "" {
 		record.SwitchPolicy = list.Scheduling.SwitchPolicy
+		if existing == "" && autoHandoff != nil {
+			record.SwitchPolicy = "wait"
+			if *autoHandoff {
+				record.SwitchPolicy = "allow"
+			}
+		}
 		if a := list.find(selection.ID); a != nil {
 			record.AccountLabel = a.Label
 		}
 	}
 	record.TerminalID, record.TerminalRunning = "", true
+	record.Paused = false
 	record.Connection = uuid.NewString()
 	if record.ResumeTranscript != "" && record.Switch != nil {
 		record.Connection = record.Switch.ID
 	}
 	payload := map[string]any{"id": record.Connection, "session_id": record.CLIID, "prefix": prefix, "config": record.GuestConfig}
+	if s.codexWindow() != "" && !isClientMountPath(workspace) {
+		payload["codex_enabled"] = true
+	}
+	if len(directories) > 0 {
+		payload["additional_directories"] = directories
+	}
 	if record.Resume {
 		payload["resume"] = record.CLIID
 	}
@@ -659,47 +755,17 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		payload["switch_id"] = record.Switch.ID
 		payload["continue_after_switch"] = record.Switch.Continue
 	}
-	if s.macosGuest != nil && record.GuestWorkspace != "" {
-		root := s.cliWorkspace(workspace)
-		if legacyWorkspace != "" {
-			root = legacyWorkspace
-		}
-		if !cliWorkspaceWithin(record.GuestWorkspace, root, false) {
-			return "", nil, errors.New("会话目录不在已授权的 macOS 项目内")
-		}
-		payload["project_subdir"] = strings.TrimPrefix(strings.TrimPrefix(record.GuestWorkspace, root), "/")
-	}
 	data, _ := json.Marshal(payload)
 	record.CanSend = new(bool)
 	record.ConnectionNotice = ""
-	if legacyWorkspace != "" {
-		record.ConnectionNotice = macOSLegacyWorkspaceNotice
-	}
-	if s.windowsGuest != nil {
-		binding, err := s.windowsProjectForHost(workspace)
-		if err != nil {
-			return "", nil, err
-		}
-		record.GuestWorkspace = binding.Path
-		if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
-			return "", nil, err
-		}
-		return string(data), record, nil
-	}
-	body := s.cliHelperCommand("launch", string(data)) + "; exec bash -i"
+	body := "exec " + cliChannelCommand("terminal", string(data))
 	directory := record.GuestWorkspace
 	if directory == "" {
-		directory = s.cliWorkspace(workspace)
+		directory = guestPath(workspace)
 	}
 	record.GuestWorkspace = directory
 	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
 		return "", nil, err
-	}
-	if s.macosGuest != nil {
-		if legacyWorkspace != "" {
-			return "cd -- " + shellescape.Quote(legacyWorkspace) + " && exec " + s.cliHelperCommand("macos-launch", string(data)), record, nil
-		}
-		return s.macOSClaudeLaunch(workspace, string(data)), record, nil
 	}
 	script := "cd " + shellescape.Quote(directory) + " && exec env TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 bash -lic " + shellescape.Quote(body)
 	return script, record, nil
@@ -713,6 +779,9 @@ func (s *Server) isTerminalConversation(id string) bool {
 }
 
 func (s *Server) stopTerminalConversation(ctx context.Context, view mobileSession, turnID string) (mobileSession, error) {
+	if view.Paused {
+		return view, errors.New("Claude 已暂停，请先继续对话")
+	}
 	if len(view.Turns) == 0 || view.Turns[len(view.Turns)-1].ID != turnID || view.Turns[len(view.Turns)-1].Status != "running" {
 		return view, errors.New("本轮运行状态已变化，请重新读取")
 	}

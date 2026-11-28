@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
-import { createWorkbench, openWorkbenchSettings } from "./workbench-fixture.mjs";
+import { createWorkbench } from "./workbench-fixture.mjs";
 
 for (const system of ["macos", "windows-11", "debian"]) {
   const calls = [];
@@ -38,7 +38,7 @@ for (const system of ["macos", "windows-11", "debian"]) {
   } });
   const { page, browser, errors } = fixture;
   try {
-    await openWorkbenchSettings(page);
+    await page.getByRole("button", { name: "设置", exact: true }).click();
     await page.getByRole("navigation", { name: "设置分组" }).getByRole("button", { name: "环境与恢复", exact: true }).click();
     const panel = page.getByRole("region", { name: "环境清理" });
     await panel.getByRole("button", { name: "只读盘点", exact: true }).waitFor();
@@ -73,8 +73,5 @@ for (const system of ["macos", "windows-11", "debian"]) {
     assert.deepEqual(calls.map(call => call.action), ["inventory", "clean", "inventory", "restore", "inventory", "inventory"]);
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ system, passed: true, actions: calls.map(call => call.action) }));
-  } catch (error) {
-    console.error(system, errors, await page.locator("h1,h2,h3,[role=alert]").allTextContents());
-    throw error;
   } finally { await browser.close(); }
 }

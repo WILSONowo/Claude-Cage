@@ -78,20 +78,48 @@ printf '%s\n' "$display_scale" > "$XDG_RUNTIME_DIR/base-display-scale"
 scale_args=(--force-device-scale-factor="$display_scale")
 if [ -x /usr/bin/xsettingsd ] && [ -x /usr/bin/dump_xsettings ]; then
   dpi=$(awk -v scale="$display_scale" 'BEGIN {printf "%.0f", scale * 96 * 1024}')
+  # Settings that stay as they are when a viewer changes the density.
   # Cage owns the embedded app's window controls; keep its native buttons hidden.
-  printf 'Xft/DPI %s\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI %s\nGtk/DecorationLayout ":"\n' "$dpi" "$dpi" > "$XDG_RUNTIME_DIR/xsettings.conf"
-  /usr/bin/xsettingsd --config="$XDG_RUNTIME_DIR/xsettings.conf" &
-  settings_pid=$!
-  settings_deadline=$((SECONDS + 4))
-  for i in $(seq 1 60); do
-    kill -0 "$settings_pid"
-    if /usr/bin/timeout .5 /usr/bin/dump_xsettings 2>/dev/null | grep -Fx "Xft/DPI $dpi" >/dev/null; then break; fi
-    if [ "$SECONDS" -ge "$settings_deadline" ]; then break; fi
-    sleep .05
-  done
-  kill -0 "$settings_pid"
-  /usr/bin/timeout .5 /usr/bin/dump_xsettings | grep -Fx "Xft/DPI $dpi" >/dev/null
-  printf '%s\n' "$settings_pid" > "$XDG_RUNTIME_DIR/xsettings.pid"
+  printf 'Gtk/DecorationLayout ":"\n' > "$XDG_RUNTIME_DIR/xsettings.fixed"
+  if [ "$display_scale" = 1.5 ]; then
+    # Favoring smoothness gives up the app's animations too: while one plays,
+    # the app repaints its whole message area on every frame.
+    printf 'Gtk/EnableAnimations 0\n' >> "$XDG_RUNTIME_DIR/xsettings.fixed"
+  fi
+  guest_theme=
+  if [ -r "$HOME/.config/claude-cage/theme-variant" ]; then
+    read -r guest_theme < "$HOME/.config/claude-cage/theme-variant" || true
+    if [ "$guest_theme" = dark ]; then
+      printf 'Net/ThemeName "Adwaita-dark"\nGtk/ApplicationPreferDarkTheme 1\n' >> "$XDG_RUNTIME_DIR/xsettings.fixed"
+    elif [ "$guest_theme" = light ]; then
+      printf 'Net/ThemeName "Adwaita"\nGtk/ApplicationPreferDarkTheme 0\n' >> "$XDG_RUNTIME_DIR/xsettings.fixed"
+    fi
+  fi
+  if [ -n "$guest_theme" ] && command -v gsettings >/dev/null 2>&1; then
+    if [ "$guest_theme" = dark ]; then
+      gsettings set org.gnome.desktop.interface color-scheme prefer-dark 2>/dev/null || true
+      gsettings set org.gnome.desktop.interface gtk-theme Adwaita-dark 2>/dev/null || true
+    elif [ "$guest_theme" = light ]; then
+      gsettings set org.gnome.desktop.interface color-scheme prefer-light 2>/dev/null || true
+      gsettings set org.gnome.desktop.interface gtk-theme Adwaita 2>/dev/null || true
+    fi
+  fi
+  { printf 'Xft/DPI %s\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI %s\n' "$dpi" "$dpi"; cat "$XDG_RUNTIME_DIR/xsettings.fixed"; } > "$XDG_RUNTIME_DIR/xsettings.conf"
+  xsettingsd --config="$XDG_RUNTIME_DIR/xsettings.conf" &
+  printf '%s\n' "$!" > "$XDG_RUNTIME_DIR/xsettings.pid"
+  /usr/bin/python3 - <<'CAGE_DESKTOP_DPI_READY'
+import time
+from Xlib import display
+connection = display.Display()
+selection = connection.intern_atom('_XSETTINGS_S0')
+for attempt in range(60):
+    if connection.get_selection_owner(selection):
+        break
+    time.sleep(.05)
+else:
+    raise RuntimeError('Desktop display settings unavailable')
+connection.close()
+CAGE_DESKTOP_DPI_READY
   scale_args=()
 fi
 /usr/local/bin/cage-desktop-files &
@@ -105,7 +133,29 @@ test -S "$XDG_RUNTIME_DIR/files.sock"
 export GTK_USE_PORTAL=1
 # Openbox is not auto-detected as a libsecret desktop by Electron. Select the
 # unlocked keyring explicitly so OAuth tokens survive application restarts.
-/usr/local/bin/cage-input-session /usr/bin/python3 -I /usr/local/bin/client_runtime.py claude-desktop "${scale_args[@]}" --password-store=gnome-libsecret --xdg-portal-required-version=3 &
+# Desktop emits the active identity from its native account provider after
+# the renderer confirms the login. Keep the filtered stream in the unit's
+# private, ephemeral runtime directory; no callback or cookie is inspected.
+history_args=()
+if [[ -s "$XDG_RUNTIME_DIR/account-scope" ]]; then
+  read -r _ _ code subject < "$XDG_RUNTIME_DIR/account-scope"
+  if [[ $code =~ ^[a-f0-9]{24}$ ]]; then
+    export CLAUDE_CONFIG_DIR="$HOME/.local/share/cage/claude-accounts/$code/config"
+    mkdir -p "$CLAUDE_CONFIG_DIR"
+    # Desktop's Code tab starts the CLI without Cage's launch flags. Link the
+    # shared skills and instructions and add shared settings first; a conflict
+    # keeps the original files, is logged by this unit and does not block Desktop.
+    /usr/local/bin/cage-claude-account share "$code" >/dev/null || :
+    if [[ $subject =~ ^[a-f0-9]{64}$ ]]; then
+      history_args=("$CLAUDE_CONFIG_DIR" "$subject")
+    fi
+  fi
+fi
+lang_args=()
+if [[ "${CAGE_LANGUAGE:-}" =~ ^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$ ]]; then
+  lang_args=("--lang=${CAGE_LANGUAGE}")
+fi
+DESKTOP_LOG_LEVEL=debug CLAUDE_ENABLE_LOGGING=1 DEBUG='*current-account*' /usr/local/bin/cage-input-session /usr/bin/python3 -I /usr/local/bin/client_runtime.py claude-desktop "${scale_args[@]}" ${lang_args[@]+"${lang_args[@]}"} --password-store=gnome-libsecret --xdg-portal-required-version=3 > >(/usr/bin/python3 -I /usr/local/lib/desktop-identity.py "$XDG_RUNTIME_DIR/account.json" "${history_args[@]}") &
 app_pid=$!
 printf '%s\n' "$app_pid" > "$XDG_RUNTIME_DIR/app-pid"
 # The service becomes ready only after the application has opened a window.

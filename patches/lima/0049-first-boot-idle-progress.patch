@@ -6,28 +6,51 @@ firing while cloud-init progress was missing. A wait that a deadline ends
 before cloud-init reports completion is now an error, not a ready VM.
 
 diff --git a/pkg/instance/start.go b/pkg/instance/start.go
-index 582dec14..67f9bfbc 100644
+index 5a5c0b29..02d0c193 100644
 --- a/pkg/instance/start.go
 +++ b/pkg/instance/start.go
-@@ -398,8 +398,10 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
- 		err                  error
+@@ -372,11 +372,13 @@ func waitHostAgentStart(_ context.Context, haPIDPath, haStderrPath string) error
+ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdoutPath, haStderrPath string, begin time.Time, showProgress bool) error {
+ 	ctx, cancel := context.WithTimeout(ctx, watchHostAgentTimeout(ctx))
+ 	defer cancel()
+-	// With an idle timeout, any hostagent event (including each cloud-init
+-	// output line in progress mode) postpones the deadline: a boot that keeps
+-	// making progress is not cut off, a stalled one still fails.
++	// With an idle timeout, boot progress (including each cloud-init output
++	// line in progress mode) postpones the deadline: a boot that keeps making
++	// progress is not cut off, a stalled one still fails. Periodic events, such
++	// as port forwarding, repeat the last status and are not progress.
+ 	ctx, touch, idleExpired := withIdleDeadline(ctx, watchHostAgentIdleTimeout(ctx))
+ 	defer touch(false)
++	var lastProgress string
+ 
+ 	var (
+ 		printedSSHLocalPort  bool
+@@ -386,7 +388,10 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
  	)
  
-+	var lastProgress string
  	onEvent := func(ev hostagentevents.Event) bool {
--		if ev.Status.CloudInitProgress != nil && ev.Status.CloudInitProgress.LogLine != "" {
-+		if state := bootProgress(ev.Status); state != lastProgress {
-+			lastProgress = state
- 			select {
- 			case progress <- struct{}{}:
- 			default:
-@@ -480,9 +482,19 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
+-		touch(true)
++		if progress := bootProgress(ev.Status); progress != lastProgress {
++			lastProgress = progress
++			touch(true)
++		}
+ 		if !printedSSHLocalPort && ev.Status.SSHLocalPort != 0 {
+ 			logrus.Infof("SSH Local Port: %d", ev.Status.SSHLocalPort)
+ 			printedSSHLocalPort = true
+@@ -461,10 +466,25 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
+ 		}
  		return errors.New("did not receive an event with the `running` status")
  	}
- 
++	// Watch also returns when a deadline ends the wait for cloud-init. The VM
++	// runs, but its provisioning is not known to be complete.
 +	if showProgress && !cloudInitCompleted {
++		if idleExpired() {
++			return fmt.Errorf("cloud-init did not report completion: no boot progress for %v (hint: see %#q)", watchHostAgentIdleTimeout(ctx), haStderrPath)
++		}
 +		return fmt.Errorf("cloud-init did not report completion (hint: see %#q)", haStderrPath)
 +	}
+ 
  	return nil
  }
  
@@ -38,29 +61,33 @@ index 582dec14..67f9bfbc 100644
 +	return fmt.Sprintf("%v|%v|%v|%q|%d|%+v", status.Running, status.Degraded, status.Exiting, status.Errors, status.SSHLocalPort, status.CloudInitProgress)
 +}
 +
- type watchHostAgentEventsTimeoutKey = struct{}
- 
- // WithWatchHostAgentTimeout sets the value of the timeout to use for
+ // withIdleDeadline cancels ctx after idle passes without touch(true).
+ // touch(false) stops the timer. An idle of zero disables the deadline.
+ func withIdleDeadline(ctx context.Context, idle time.Duration) (context.Context, func(bool), func() bool) {
 diff --git a/pkg/instance/start_idle_test.go b/pkg/instance/start_idle_test.go
-new file mode 100644
-index 00000000..dc0c292f
---- /dev/null
+index 9d40f972..bcc5fbdc 100644
+--- a/pkg/instance/start_idle_test.go
 +++ b/pkg/instance/start_idle_test.go
-@@ -0,0 +1,101 @@
-+package instance
-+
-+import (
-+	"context"
+@@ -2,8 +2,15 @@ package instance
+ 
+ import (
+ 	"context"
 +	"encoding/json"
 +	"os"
 +	"path/filepath"
 +	"strings"
-+	"testing"
-+	"time"
+ 	"testing"
+ 	"time"
 +
 +	hostagentevents "github.com/lima-vm/lima/v2/pkg/hostagent/events"
 +	"github.com/lima-vm/lima/v2/pkg/limatype"
-+)
+ )
+ 
+ func TestWithIdleDeadlineExtendsOnProgress(t *testing.T) {
+@@ -57,3 +64,87 @@ func TestWatchHostAgentTimeoutsUseSeparateKeys(t *testing.T) {
+ 		t.Fatal("setting the overall timeout after the idle one lost a value")
+ 	}
+ }
 +
 +// Port forwarding and vsock events repeat the last boot status every few
 +// seconds; only a change of that status, such as a new cloud-init line, is
@@ -123,10 +150,8 @@ index 00000000..dc0c292f
 +	writeHostAgentEvent(t, stdout, hostagentevents.Status{SSHLocalPort: 60022, CloudInitProgress: progress})
 +	writeHostAgentEvent(t, stdout, hostagentevents.Status{Running: true, SSHLocalPort: 60022, CloudInitProgress: progress})
 +	done := make(chan struct{})
-+	stopped := make(chan struct{})
-+	defer func() { close(done); <-stopped }()
++	defer close(done)
 +	go func() {
-+		defer close(stopped)
 +		for {
 +			select {
 +			case <-done:
@@ -136,12 +161,11 @@ index 00000000..dc0c292f
 +			}
 +		}
 +	}()
-+	ctx := WithWatchHostAgentTimeout(WithLinuxBaseProvisioning(context.Background()), 400*time.Millisecond)
-+	osType := limatype.LINUX
-+	inst := &limatype.Instance{Config: &limatype.LimaYAML{OS: &osType}}
++	ctx := WithWatchHostAgentIdleTimeout(WithWatchHostAgentTimeout(context.Background(), 30*time.Second), 400*time.Millisecond)
++	inst := &limatype.Instance{Config: &limatype.LimaYAML{}}
 +	started := time.Now()
 +	err := watchHostAgentEvents(ctx, inst, stdout, stderr, begin, true)
-+	if err == nil || !strings.Contains(err.Error(), "没有观察到") {
++	if err == nil || !strings.Contains(err.Error(), "no boot progress") {
 +		t.Fatalf("stalled cloud-init progress ended with %v", err)
 +	}
 +	if elapsed := time.Since(started); elapsed > 10*time.Second {

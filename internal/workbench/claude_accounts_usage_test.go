@@ -137,7 +137,7 @@ func TestClaudeUsageUnregisteredDefaultRequiresTheDisplayedIdentity(t *testing.T
 	body := `{"action":"refresh_default","identity":"` + a.subject() + `"}`
 	w := request(s, "POST", "/api/claude-accounts", s.origin, body, true)
 	var v claudePanel
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &v) != nil || len(v.Accounts) != 0 || v.Detected == nil || v.Detected.Quota == nil || v.Detected.Quota.FiveHour.UsedPercentage != 58 || v.Detected.UsageStatus != "partial" {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &v) != nil || len(v.Accounts) != 1 || v.Accounts[0].Quota == nil || v.Accounts[0].Quota.FiveHour.UsedPercentage != 58 || v.Accounts[0].UsageStatus != "partial" {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	current = claudeGuestSnapshot{LoggedIn: true, Email: "b@example.org"}
@@ -145,7 +145,7 @@ func TestClaudeUsageUnregisteredDefaultRequiresTheDisplayedIdentity(t *testing.T
 		t.Fatal("stale A triggered usage for B", w.Code, calls)
 	}
 	v, _, err := s.claudePanelView(context.Background())
-	if err != nil || v.Detected == nil || v.Detected.Quota != nil || v.Detected.UsageStatus != "" {
+	if err != nil || len(v.Accounts) != 2 || v.Accounts[1].Quota != nil || v.Accounts[1].UsageStatus != "" {
 		t.Fatal("B inherited A's readings", v, err)
 	}
 	current = a
@@ -299,10 +299,10 @@ func TestClaudeUsageKeepsExpiredHistoricalWindowsForBothSources(t *testing.T) {
 		s.activities.Wait()
 	}
 	view, _, err := s.claudePanelView(context.Background())
-	if err != nil || view.Detected == nil {
+	if err != nil || len(view.Accounts) != 2 {
 		t.Fatal(view, err)
 	}
-	for _, q := range []*claudeQuota{view.Accounts[0].Quota, view.Detected.Quota} {
+	for _, q := range []*claudeQuota{view.Accounts[0].Quota, view.Accounts[1].Quota} {
 		if q == nil || q.FiveHour == nil || q.SevenDay == nil || q.FiveHour.UsedPercentage != 100 || q.FiveHour.ObservedAt != history.ObservedAt || q.SevenDay.ObservedAt != history.ObservedAt {
 			t.Fatal("missing read discarded or retimestamped historical quota", q)
 		}
@@ -355,5 +355,85 @@ func TestClaudeUsageFailedBatchOnlyRetriesOnOpeningAfterDebounce(t *testing.T) {
 	open()
 	if calls.Load() != 2 || get().UsagePanelRunning {
 		t.Fatal("did not retry on the next real panel open")
+	}
+}
+
+func TestClaudeDesktopOnlyUsageBeforeAndAfterCodeLogin(t *testing.T) {
+	s, list := usageServer(t, 2)
+	desktop, code := &list.Accounts[0], &list.Accounts[1]
+	desktop.CodeUnlinked, desktop.Status, desktop.UsageStatus = true, "changed", "identity_changed"
+	desktop.DesktopInstanceID, desktop.DesktopStatus = desktop.ID, "ready"
+	desktop.UsageCheckedAt = time.Now().Unix()
+	desktop.Quota = &claudeQuota{FiveHour: &claudeWindow{UsedPercentage: 35}}
+	code.Status, code.UsageStatus, code.Enabled = "changed", "identity_changed", false
+	if err := s.saveClaudeAccounts(list); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := s.loadClaudeAccounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := list.find(desktop.ID); a.Status != "signed_out" || a.DesktopStatus != "ready" || a.UsageStatus != "" || a.UsageCheckedAt != 0 || a.Quota.FiveHour.UsedPercentage != 35 {
+		t.Fatalf("incorrect Desktop-only status or lost historical quota: %+v", a)
+	}
+	if a := list.find(code.ID); a.Status != "changed" || a.UsageStatus != "identity_changed" {
+		t.Fatalf("lost genuine Code identity change: %+v", a)
+	}
+
+	s.claudeAccounts.probe = func(context.Context, string) (claudeGuestSnapshot, error) {
+		t.Error("polled a Code profile before authorization")
+		return claudeGuestSnapshot{}, nil
+	}
+	s.claudeAccounts.usageProbe = func(context.Context, string, string) (claudeGuestSnapshot, error) {
+		t.Error("queried usage before Code authorization")
+		return claudeGuestSnapshot{}, nil
+	}
+	ctx := context.Background()
+	s.pollClaudeAccounts(list)
+	s.startClaudePanelUsage(list)
+	s.activities.Wait()
+	input := claudeAccountInput{Action: "refresh", ID: desktop.ID}
+	if err := s.refreshClaudeUsage(ctx, input); err == nil {
+		t.Fatal("manual refresh accepted an unbound Code profile")
+	}
+
+	reading := claudeGuestSnapshot{LoggedIn: true, Email: desktop.Email, UsageStatus: "unavailable"}
+	s.claudeAccounts.probe = func(context.Context, string) (claudeGuestSnapshot, error) { return reading, nil }
+	if err := s.confirmClaudeLogin(ctx, desktop.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.claudeAccounts.usageProbe = func(context.Context, string, string) (claudeGuestSnapshot, error) { return reading, nil }
+	if err := s.refreshClaudeUsage(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	list, err = s.loadClaudeAccounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := list.find(desktop.ID); len(list.Accounts) != 2 || a == nil || a.CodeUnlinked || a.Status != "ready" || a.DesktopStatus != "ready" || a.UsageStatus != "unavailable" {
+		t.Fatalf("completed Code login did not bind to the original card: %+v", a)
+	}
+}
+
+func TestClaudeUsageDropsResultAfterCodeUnlinked(t *testing.T) {
+	s, list := usageServer(t, 1)
+	a := &list.Accounts[0]
+	s.claudeAccounts.usageProbe = func(context.Context, string, string) (claudeGuestSnapshot, error) {
+		// Simulate replacing the account with a Desktop-only record while the guest runs.
+		a.CodeUnlinked, a.Status = true, "signed_out"
+		if err := s.saveClaudeAccounts(list); err != nil {
+			t.Fatal(err)
+		}
+		return claudeGuestSnapshot{LoggedIn: true, Email: a.Email, UsageStatus: "reported", Quota: &claudeQuota{
+			ObservedAt: time.Now().Unix(), FiveHour: &claudeWindow{UsedPercentage: 12},
+		}}, nil
+	}
+	if err := s.refreshClaudeUsage(context.Background(), claudeAccountInput{Action: "refresh", ID: a.ID}); err == nil {
+		t.Fatal("accepted a stale result for an unbound Code profile")
+	}
+	saved, err := s.loadClaudeAccounts()
+	if err != nil || saved.Accounts[0].Quota != nil {
+		t.Fatal("stale result wrote quota", saved, err)
 	}
 }

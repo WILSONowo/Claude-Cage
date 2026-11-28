@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { openWorkbenchSettings } from "./open-workbench-settings.mjs";
 import { createWorkbench, chooseInline } from "./workbench-fixture.mjs";
 
 const output = path.resolve(process.env.CAGE_SSH_QA_OUTPUT || "_output/qa/manual-ssh");
@@ -32,7 +31,7 @@ for (const platform of ["darwin", "windows", "linux"]) {
       if (!fail) saved.sources.push({ id: job.id, name: body.name, nodes: [{ id: job.id, name: node.name, type: node.type }], remote: false, updated_at: new Date().toISOString() });
       return r.fulfill({ json: job });
     });
-    await openWorkbenchSettings(page);
+    await page.getByRole("button", { name: /^设置/ }).click();
     await page.getByRole("button", { name: "网络与代理", exact: true }).click();
     await page.getByRole("tab", { name: "订阅", exact: true }).click();
     const open = async () => {

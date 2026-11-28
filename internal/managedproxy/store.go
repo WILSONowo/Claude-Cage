@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sylvinus/agent-vm/internal/exitpolicy"
@@ -51,6 +53,7 @@ type Store struct {
 	Revision     string                       `json:"revision"`
 	Selected     string                       `json:"selected"`
 	Chain        []string                     `json:"chain,omitempty"`
+	RouteHops    []RouteHop                   `json:"route_hops,omitempty"`
 	Sources      []Source                     `json:"sources"`
 	ExitPolicies map[string]exitpolicy.Policy `json:"exit_policies,omitempty"`
 	// GuestDNS and BootstrapDNS copy the Cage DNS settings when a route is
@@ -97,15 +100,45 @@ func Token() string {
 func Dir(profile string) string { return filepath.Join(profile, "proxy") }
 func Socket(profile string) string {
 	if runtime.GOOS == "windows" {
-		if dir, err := host.PrivateSocketDir(profile, len(`\proxy.sock`), false); err == nil {
-			return filepath.Join(dir, "proxy.sock")
+		if path, err := windowsSocket(profile, false); err == nil {
+			return path
 		}
-		// Runtime also renders candidate configurations for validation. Starting
-		// or contacting a live core resolves the private directory with errors.
+		// No usable directory: starting the core reports WindowsSocket's cause.
 		return filepath.Join(Dir(profile), "control.sock")
 	}
 	h := sha256.Sum256([]byte(filepath.Clean(profile)))
 	return filepath.Join("/tmp", fmt.Sprintf("cage-proxy-%d-%x", os.Getuid(), h[:8]), "control.sock")
+}
+
+var windowsSockets sync.Map
+
+// WindowsSocket is the core's control socket in a private ASCII directory
+// outside AppData and Temp, where Windows AF_UNIX sockets could not be
+// connected or removed (#484). The choice is stable for a profile. Starting
+// the core creates the directory; other callers only look it up.
+func WindowsSocket(profile string) (string, error) { return windowsSocket(profile, true) }
+
+func windowsSocket(profile string, create bool) (string, error) {
+	key := filepath.Clean(profile)
+	if path, ok := windowsSockets.Load(key); ok && !create {
+		return path.(string), nil
+	}
+	dir, err := host.PrivateSocketDir(key, len(`\proxy.sock`), create)
+	if !create && dir != "" && errors.Is(err, os.ErrNotExist) {
+		return filepath.Join(dir, "proxy.sock"), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	path := dir + `\proxy.sock`
+	windowsSockets.Store(key, path)
+	return path, nil
+}
+
+// legacyWindowsSocket is where versions before #484 placed the socket.
+func legacyWindowsSocket(profile string) string {
+	h := sha256.Sum256([]byte(filepath.Clean(profile)))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("cage-proxy-%x", h[:8]), "control.sock")
 }
 func Load(profile string) (Store, error) {
 	b, missing, err := readStore(profile)
@@ -191,32 +224,50 @@ func (s Store) Count() int {
 	return n
 }
 func (s *Store) Import(name, rawURL string, data []byte, id string, interval int, usage string) error {
+	_, err := s.ImportWithPruned(name, rawURL, data, id, interval, usage)
+	return err
+}
+
+// ImportWithPruned imports or refreshes a source. When refreshing a source that
+// supplies nodes for a custom auto-switch relay pool, removed candidates are
+// pruned automatically as long as at least one usable candidate remains; the
+// pruned count is returned so the caller can inform the user.
+func (s *Store) ImportWithPruned(name, rawURL string, data []byte, id string, interval int, usage string) (int, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 100 {
-		return errors.New("请填写 1–100 字节的来源名称")
+		return 0, errors.New("请填写 1–100 字节的来源名称")
 	}
 	if interval < 0 || interval > 168 {
-		return errors.New("更新间隔应为 0–168 小时，0 表示手动更新")
+		return 0, errors.New("更新间隔应为 0–168 小时，0 表示手动更新")
 	}
 	if id == "" {
 		id = Token()[:16]
 	}
 	nodes, skipped, err := parseNodes(data, id)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	nodeDNS, err := subscriptionNodeDNS(data)
 	if err != nil {
-		return fmt.Errorf("%w：%s", ErrSourceDNS, err)
+		return 0, err
 	}
-	src := Source{NodeDNS: nodeDNS, ID: id, Name: name, URL: rawURL, Interval: interval, Updated: time.Now(), Attempted: time.Now(), Nodes: nodes, Usage: usage, Skipped: skipped}
+	src := Source{ID: id, Name: name, URL: rawURL, Interval: interval, Updated: time.Now(), Attempted: time.Now(), Nodes: nodes, Usage: usage, Skipped: skipped, NodeDNS: nodeDNS}
 	for i := range s.Sources {
 		if s.Sources[i].ID == id {
+			if len(s.RouteHops) > 0 {
+				nextHops, pruned, err := s.refreshRouteHopsForSource(i, src)
+				if err != nil {
+					return 0, err
+				}
+				s.Sources[i] = src
+				s.RouteHops = nextHops
+				return pruned, nil
+			}
 			// Refresh must retain every hop of the saved route, including legacy
 			// node-level dialers. A partial import cannot shorten a working chain.
 			route, routeErr := s.Route()
-			if s.Selected != "" && routeErr != nil {
-				return routeErr
+			if s.Selected != "" && routeErr != nil && !errors.Is(routeErr, ErrLocalProxyNode) {
+				return 0, routeErr
 			}
 			available := make(map[string]bool, len(nodes))
 			for _, n := range nodes {
@@ -235,15 +286,15 @@ func (s *Store) Import(name, rawURL string, data []byte, id string, interval int
 							break
 						}
 					}
-					return fmt.Errorf("订阅更新移除或跳过了当前出口或中转节点 %q：%s；原配置已保留，请先应用其他节点再更新", old.Name, reason)
+					return 0, fmt.Errorf("订阅更新移除或跳过了当前出口或中转节点 %q：%s；原配置已保留，请先应用其他节点再更新", old.Name, reason)
 				}
 			}
 			s.Sources[i] = src
-			return nil
+			return 0, nil
 		}
 	}
 	s.Sources = append(s.Sources, src)
-	return nil
+	return 0, nil
 }
 
 func unsafeOption(v any) bool {
@@ -287,6 +338,25 @@ func unsafeField(key string, value any) bool {
 // Route returns the actual hops from entry to exit. Explicit UI chains override
 // dialers at runtime without modifying subscription nodes or their credentials.
 func (s Store) Route() ([]string, error) {
+	return s.route(s.BlockedNodes())
+}
+
+func (s Store) route(blocked map[string]string) ([]string, error) {
+	if len(s.RouteHops) > 0 {
+		hops, err := s.resolveRoute(blocked, 1)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, len(hops))
+		for i, hop := range hops {
+			out[i] = hop.targetName()
+		}
+		return out, nil
+	}
+	return s.routeLegacy(blocked)
+}
+
+func (s Store) routeLegacy(blocked map[string]string) ([]string, error) {
 	if _, ok := s.Find(s.Selected); !ok {
 		return nil, errors.New("请先选择有效的最终出口")
 	}
@@ -304,7 +374,7 @@ func (s Store) Route() ([]string, error) {
 			}
 			seen[id] = true
 		}
-		return append([]string(nil), s.Chain...), nil
+		return s.checkRouteNodes(append([]string(nil), s.Chain...), blocked)
 	}
 	var reversed []string
 	seen := map[string]bool{}
@@ -320,26 +390,27 @@ func (s Store) Route() ([]string, error) {
 	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
 		reversed[i], reversed[j] = reversed[j], reversed[i]
 	}
-	return reversed, nil
+	return s.checkRouteNodes(reversed, blocked)
 }
 
 func (s Store) Runtime(profile string) ([]byte, error) {
-	route, err := s.Route()
+	return s.runtimeWithSocket(Socket(profile))
+}
+
+func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
+	blocked := s.BlockedNodes()
+	hops, err := s.resolveRoute(blocked, 1)
 	if err != nil {
 		return nil, err
 	}
-	dialers := map[string]string{}
-	for i, id := range s.Chain {
-		dialers[id] = ""
-		if i > 0 {
-			dialers[id] = s.Chain[i-1]
-		}
-	}
-	originals := map[string]map[string]any{}
+	dialers := hopDialers(hops, len(s.RouteHops) > 0 || len(s.Chain) > 0)
 	proxies := []map[string]any{}
+	originals := map[string]map[string]any{}
 	for _, src := range s.Sources {
 		for _, n := range src.Nodes {
-			originals[n.ID] = n.Config
+			if blocked[n.ID] != "" {
+				continue
+			}
 			config := make(map[string]any, len(n.Config))
 			for key, value := range n.Config {
 				config[key] = value
@@ -348,7 +419,9 @@ func (s Store) Runtime(profile string) ([]byte, error) {
 			if err := normalizeWebSocket(config); err != nil {
 				return nil, fmt.Errorf("节点 %q：%w", n.Name, err)
 			}
+			originals[n.ID] = config
 			if via, overridden := dialers[n.ID]; overridden {
+				config = maps.Clone(config)
 				delete(config, "dialer-proxy")
 				if via != "" {
 					config["dialer-proxy"] = via
@@ -359,15 +432,65 @@ func (s Store) Runtime(profile string) ([]byte, error) {
 	}
 	// Infrastructure DNS bootstraps only the core's server domains. Guest DNS
 	// remains behind Cage Egress, and there is no host-system resolver fallback.
+	// Top-level ipv6 (mihomo v1.19.33: resolver.DisableIPv6 = !ipv6, global to
+	// the core) also makes every proxy server domain resolve AAAA and dial over
+	// IPv6. It is enabled only when a node on the selected route uses a
+	// literal IPv6 server address, so the core can dial that hop; other loaded
+	// nodes never turn it on. dns.ipv6 only controls AAAA answers of the core's
+	// own DNS listener (none is configured) and stays false. Cage Egress keeps
+	// blocking all guest IPv6 and enforcing IPv4 exits.
 	dns := map[string]any{"enable": true, "ipv6": false, "use-hosts": false, "use-system-hosts": false, "default-nameserver": s.NodeResolvers(), "proxy-server-nameserver": s.NodeResolvers(), "nameserver": s.coreNameservers()}
-	policies, err := s.sourceDNSPolicies()
+	policies, err := s.sourceDNSPolicies(blocked)
 	if err != nil {
 		return nil, err
 	}
 	if len(policies) > 0 {
 		dns["proxy-server-nameserver-policy"] = policies
 	}
-	config := map[string]any{"mixed-port": s.Port, "bind-address": "127.0.0.1", "allow-lan": false, "authentication": []string{"cage:" + s.Auth}, "skip-auth-prefixes": []string{}, "mode": "rule", "ipv6": routeHasIPv6Server(route, originals), "log-level": "warning", "find-process-mode": "off", "external-controller-unix": Socket(profile), "tun": map[string]any{"enable": false}, "dns": dns, "geo-auto-update": false, "profile": map[string]any{"store-selected": false}, "proxies": proxies, "proxy-groups": []any{map[string]any{"name": Group, "type": "select", "proxies": []string{s.Selected}}}, "rules": []string{"MATCH," + Group}}
+	config := map[string]any{"mixed-port": s.Port, "bind-address": "127.0.0.1", "allow-lan": false, "skip-auth-prefixes": []string{}, "mode": "rule", "ipv6": resolvedRouteHasIPv6Server(hops, originals), "log-level": "warning", "find-process-mode": "off", "external-controller-unix": socketPath, "tun": map[string]any{"enable": false}, "dns": dns, "geo-auto-update": false, "profile": map[string]any{"store-selected": false}, "proxy-groups": s.relayProxyGroups(hops)}
+	// An explicit environment chain can override imported dialers. Named
+	// account routes retain the node's imported chain, including dependent hops.
+	targets := map[string]string{}
+	var accountTarget func(string) string
+	accountTarget = func(id string) string {
+		if target, ok := targets[id]; ok {
+			return target
+		}
+		targets[id] = id
+		original := originals[id]
+		parent, _ := original["dialer-proxy"].(string)
+		via := parent
+		if parent != "" {
+			via = accountTarget(parent)
+		}
+		applied, overridden := dialers[id]
+		if via != parent || overridden && applied != parent {
+			clone := maps.Clone(original)
+			name := "route-" + id
+			clone["name"] = name
+			if via != "" {
+				clone["dialer-proxy"] = via
+			}
+			proxies = append(proxies, clone)
+			targets[id] = name
+		}
+		return targets[id]
+	}
+	auth := []string{"cage:" + s.Auth}
+	rules := []string{"IN-USER,cage," + Group}
+	for _, src := range s.Sources {
+		for _, n := range src.Nodes {
+			if blocked[n.ID] != "" {
+				continue
+			}
+			user := nodeUser(n.ID)
+			auth = append(auth, user+":"+s.nodePassword(n.ID))
+			rules = append(rules, "IN-USER,"+user+","+accountTarget(n.ID))
+		}
+	}
+	config["proxies"] = proxies
+	config["authentication"] = auth
+	config["rules"] = append(rules, "MATCH,REJECT")
 	// Measure a request on the established connection rather than folding
 	// protocol and TLS setup into the node's displayed HTTP latency.
 	config["unified-delay"] = true

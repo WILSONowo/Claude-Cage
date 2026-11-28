@@ -58,3 +58,44 @@ func TestCLIChannelUsesSharedControlSession(t *testing.T) {
 		t.Fatalf("helper did not run in the guest home: %v", err)
 	}
 }
+
+func TestDesktopCodexRPCUsesSharedControlSession(t *testing.T) {
+	for _, name := range []string{"python3", "bash"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skip(name + " is unavailable")
+		}
+	}
+	s := testServer(t)
+	home, _ := filepath.EvalSymlinks(t.TempDir())
+	var starts atomic.Int32
+	command := func(ctx context.Context) *exec.Cmd {
+		starts.Add(1)
+		cmd := exec.CommandContext(ctx, "python3", "-I", "-u", "-c", guestSessionServer)
+		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
+		return cmd
+	}
+	ctx := t.Context()
+	t.Cleanup(s.controlSession.close)
+	if _, sent, err := s.controlSession.run(ctx, ctx, command, "true"); err != nil || !sent {
+		t.Fatalf("opening control connection: sent=%v err=%v", sent, err)
+	}
+	if err := s.desktopCodexRPC(ctx, "sync", map[string]any{"bindings": map[string]any{}}, nil); err == nil {
+		t.Fatal("an uninstalled connector ran")
+	}
+	if err := s.desktopCodexRPC(ctx, "install", nil, nil); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	installed, err := os.ReadFile(filepath.Join(home, ".local/share/project-collaboration/connector.py"))
+	if err != nil || string(installed) != desktopCodexHelper {
+		t.Fatalf("connector not installed intact in the guest home: %v", err)
+	}
+	var endpoints []desktopCodexEndpoint
+	for round := 0; round < 3; round++ {
+		if err := s.desktopCodexRPC(ctx, "sync", map[string]any{"bindings": map[string]any{}}, &endpoints); err != nil || len(endpoints) != 0 {
+			t.Fatalf("sync round %d: %v %#v", round, err, endpoints)
+		}
+	}
+	if starts.Load() != 1 {
+		t.Fatalf("%d control connections were opened", starts.Load())
+	}
+}

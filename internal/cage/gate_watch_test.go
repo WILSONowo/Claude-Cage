@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sylvinus/agent-vm/internal/guestprofile"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
 
@@ -16,6 +17,9 @@ import (
 // including rewrites that keep the size and modification time.
 func TestGateWatcherDecidesEveryProxyStoreChangeWithinOneTick(t *testing.T) {
 	profile := t.TempDir()
+	if _, err := guestprofile.Create(profile, guestprofile.Options{}); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(profile, "config.json")
 	instance := filepath.Join(profile, "state", "lima", "qa")
 	if err := os.MkdirAll(instance, 0700); err != nil {

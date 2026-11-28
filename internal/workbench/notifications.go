@@ -279,6 +279,8 @@ func (s *Server) notificationEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
+	// Subscribe before announcing the stream so an event published right after
+	// the window sees ": connected" is not lost.
 	events, unsubscribe := s.notifications.subscribe()
 	defer unsubscribe()
 	_ = controller.SetWriteDeadline(time.Now().Add(10 * time.Second))
@@ -322,7 +324,7 @@ func (s *Server) notificationEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) monitorTerminalNotifications(ctx context.Context) {
-	if s.windowsGuest != nil || s.macosGuest != nil || s.clientOnly || s.desktopEntry {
+	if s.clientOnly || s.desktopEntry {
 		return
 	}
 	wake := s.notifications.wakeChan()

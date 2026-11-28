@@ -43,7 +43,7 @@ func TestCloseLiveConversationTerminal(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.terminals.remove(record.TerminalID)
-			terminal := startControlledTerminal(t, &s.terminals, "claude")
+			terminal := startControlledTerminal(t, &s.terminals, nil, false, "claude")
 			terminal.mu.Lock()
 			terminal.sharedID, terminal.workspace = id, project
 			terminal.mu.Unlock()

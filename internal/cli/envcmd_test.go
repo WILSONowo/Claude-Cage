@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/sylvinus/agent-vm/internal/bashref"
@@ -141,6 +144,9 @@ func TestProjectEnvSymlink(t *testing.T) {
 	secret := filepath.Join(t.TempDir(), "secret")
 	os.WriteFile(secret, []byte("TOPSECRET=1\n"), 0o600)
 	if err := os.Symlink(secret, filepath.Join(proj, ".agent-vm.env")); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skip("Windows symlink privilege unavailable")
+		}
 		t.Fatal(err)
 	}
 	t.Chdir(proj)

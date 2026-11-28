@@ -21,6 +21,7 @@ func TestNotificationPreferencesStayOnDesktopProfile(t *testing.T) {
 	t.Cleanup(s.remote.close)
 	desktop := t.TempDir()
 	s.notificationConfigPath = filepath.Join(desktop, "config.json")
+	s.appUpdateConfigPath = filepath.Join(desktop, "config.json")
 	endpoint := "/api/client/notifications"
 	path := filepath.Join(desktop, notificationPreferenceFile)
 

@@ -25,10 +25,10 @@ try {
       await page.getByRole("dialog", { name: "选择工作项目" }).getByRole("button", { name: "取消" }).click();
       assert.equal(await composer.getByRole("textbox").inputValue(), "从空项目列表开始");
       await page.getByRole("button", { name: "打开项目", exact: true }).click();
-      const dialog = page.getByRole("dialog", { name: "打开项目", exact: true });
+      const dialog = page.getByRole("dialog", { name: "创建项目", exact: true });
       assert.equal(await dialog.getByRole("radio").count(), 0);
       await dialog.getByRole("button", { name: /选择文件夹/ }).click();
-      await dialog.getByRole("button", { name: "打开项目", exact: true }).click();
+      await dialog.getByRole("button", { name: "创建项目", exact: true }).click();
       await dialog.waitFor({ state: "detached" });
       assert.deepEqual(state.status.projects, [state.chosenFolder]);
       assert.equal(await composer.getByRole("textbox").inputValue(), "从空项目列表开始");

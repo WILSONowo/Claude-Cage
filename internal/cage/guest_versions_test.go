@@ -29,85 +29,118 @@ func requirePOSIXGuestFixture(t *testing.T) {
 }
 
 func TestGuestManifestIsPublishedOnlyAfterSuccessfulServiceStart(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("executes the Debian guest transaction using Linux flock and fsync")
-	}
-	for _, initial := range []string{"missing", "broken", "previous"} {
-		for _, failure := range []string{"services", "publish"} {
+	requirePOSIXGuestFixture(t)
+	for _, initial := range []string{"missing", "old", "current"} {
+		for _, failure := range []string{"none", "body", "publish"} {
 			t.Run(initial+"/"+failure, func(t *testing.T) {
 				dir := t.TempDir()
-				receipt := filepath.Join(dir, "components.json")
-				pending := filepath.Join(dir, "components.pending")
-				upstream := filepath.Join(dir, "components.updating")
-				old := []byte(`{"protocol":1,"revision":"previous"}`)
-				if initial == "broken" {
-					old = []byte("{")
+				path := filepath.Join(dir, "components.json")
+				pending := filepath.Join(dir, "components.updating")
+				previous := RequiredGuestManifest()
+				if initial == "old" {
+					previous.Revision = "previous"
 				}
+				old, _ := json.Marshal(previous)
 				if initial != "missing" {
-					if err := os.WriteFile(receipt, old, 0644); err != nil {
+					if err := os.WriteFile(path, old, 0644); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if err := os.WriteFile(upstream, nil, 0600); err != nil {
-					t.Fatal(err)
-				}
-				run := func(body string, failPublish bool) error {
-					// All real guest I/O stays in this temporary directory.
-					// Inject a failure of the final atomic replacement only.
-					sudo := `sudo() { "$@"; }` + "\n"
-					if failPublish {
-						sudo = `sudo() {
-    if [ "$1" != python3 ]; then "$@"; return; fi
-    python3 -c 'import os,sys
-def fail_replace(*args):
- raise OSError("fixture: cannot publish receipt")
-os.replace=fail_replace
-exec(sys.stdin.read())'
-}
+				body := `test -f "$MANIFEST_DIR/components.updating"
+if [ "$INITIAL" != missing ]; then test -f "$MANIFEST_DIR/components.json"; fi
+printf applied > "$MANIFEST_DIR/applied"
 `
+				startBody := body
+				if failure == "body" {
+					startBody += "exit 7\n"
+				}
+				out, err := runGuestManifestStart(t, dir, startBody, initial, failure == "publish")
+				if (err != nil) != (failure != "none") {
+					t.Fatalf("start: %v\n%s", err, out)
+				}
+				data, readErr := os.ReadFile(path)
+				if failure == "none" {
+					var manifest GuestManifest
+					if readErr != nil || json.Unmarshal(data, &manifest) != nil || !manifest.Current() {
+						t.Fatalf("manifest not published: %s, %v", data, readErr)
 					}
-					script := sudo + strings.ReplaceAll(markGuestStart(body), "/etc/claude-cage", dir)
-					return exec.Command("bash", "-c", script).Run()
-				}
-				body := "true"
-				if failure == "services" {
-					body = "false"
-				}
-				if err := run(body, failure == "publish"); err == nil {
-					t.Fatal("failed update accepted")
-				}
-				value, err := os.ReadFile(receipt)
-				if initial == "missing" {
-					if !os.IsNotExist(err) {
-						t.Fatal("incomplete receipt was published", err)
+					if _, err := os.Stat(pending); !os.IsNotExist(err) {
+						t.Fatal("successful start retained the pending marker", err)
 					}
-				} else if err != nil || string(value) != string(old) {
-					t.Fatal("previous manifest lost", err)
-				}
-				for _, marker := range []string{pending, upstream} {
-					if _, err := os.Stat(marker); err != nil {
-						t.Fatal("interrupted marker lost", err)
+				} else {
+					if initial == "missing" {
+						if !os.IsNotExist(readErr) {
+							t.Fatal("failed start published a manifest", readErr)
+						}
+					} else if readErr != nil || string(data) != string(old) {
+						t.Fatalf("failed start damaged the previous manifest: %s, %v", data, readErr)
 					}
-				}
-				if err := run("true", false); err != nil {
-					t.Fatal(err)
-				}
-				value, err = os.ReadFile(receipt)
-				var m GuestManifest
-				if err != nil || json.Unmarshal(value, &m) != nil || !m.Current() {
-					t.Fatal("manifest not recovered", err)
-				}
-				for _, marker := range []string{pending, upstream} {
-					if _, err := os.Stat(marker); !os.IsNotExist(err) {
-						t.Fatal("interrupted marker survived recovery", err)
+					if _, err := os.Stat(pending); err != nil {
+						t.Fatal("failed start lost the recovery marker", err)
+					}
+					// Replaying the start body recovers without downloading anything.
+					if out, err := runGuestManifestStart(t, dir, body, initial, false); err != nil {
+						t.Fatalf("recovery failed: %v\n%s", err, out)
+					}
+					var manifest GuestManifest
+					data, err := os.ReadFile(path)
+					if err != nil || json.Unmarshal(data, &manifest) != nil || !manifest.Current() {
+						t.Fatalf("recovery did not publish manifest: %s, %v", data, err)
 					}
 				}
-				if temporary, err := filepath.Glob(filepath.Join(dir, ".components-*")); err != nil || len(temporary) != 0 {
-					t.Fatalf("temporary receipts: %v, %v", temporary, err)
+				if entries, _ := filepath.Glob(filepath.Join(dir, ".components-*")); len(entries) != 0 {
+					t.Fatal("temporary manifests left behind", entries)
 				}
 			})
 		}
 	}
+}
+
+func runGuestManifestStart(t *testing.T, dir, body, initial string, failPublish bool) ([]byte, error) {
+	t.Helper()
+	python := "python3"
+	if runtime.GOOS == "windows" {
+		python = "python"
+	}
+	python, err := exec.LookPath(python)
+	if err != nil {
+		t.Fatal("Python 3 is required", err)
+	}
+	// Execute the generated shell and Python against real files. Instrument the
+	// replace boundary to check that readers still see the previous complete file.
+	bootstrap := `import os,sys,json
+from pathlib import Path
+root=Path(os.environ['MANIFEST_DIR'])
+original_replace=os.replace
+def replace(src,dst):
+ assert Path(src).parent==Path(dst).parent==root
+ assert (root/'components.updating').exists()
+ assert (root/'applied').exists()
+ json.loads(Path(src).read_text())
+ if os.environ['INITIAL']!='missing': json.loads(Path(dst).read_text())
+ if os.environ['FAIL_PUBLISH']=='true': raise OSError('injected replace failure')
+ original_replace(src,dst)
+os.replace=replace
+# Windows cannot fsync directories. Keep real file fsync/replace operations,
+# and emulate only the guest's directory handles on this test host.
+if os.name=='nt':
+ original_open,original_fsync,original_close=os.open,os.fsync,os.close
+ os.open=lambda path,flags,*args,**kwargs: -99 if Path(path)==root else original_open(path,flags,*args,**kwargs)
+ os.fsync=lambda fd: None if fd==-99 else original_fsync(fd)
+ os.close=lambda fd: None if fd==-99 else original_close(fd)
+exec(sys.stdin.read())
+`
+	prelude := `sudo() {
+ case "$1" in
+  python3) "$TEST_PYTHON" -c "$TEST_BOOTSTRAP";;
+  rm) rm -f "$MANIFEST_DIR/components.json";;
+  *) return 91;;
+ esac
+}
+`
+	cmd := exec.Command("bash", "-c", prelude+strings.ReplaceAll(markGuestStart(body), "/etc/claude-cage", filepath.ToSlash(dir)))
+	cmd.Env = append(os.Environ(), "TEST_PYTHON="+filepath.ToSlash(python), "TEST_BOOTSTRAP="+bootstrap, "MANIFEST_DIR="+filepath.ToSlash(dir), "INITIAL="+initial, fmt.Sprintf("FAIL_PUBLISH=%t", failPublish))
+	return cmd.CombinedOutput()
 }
 
 func TestToolDownloadWithRealCurlAndTLS(t *testing.T) {
@@ -234,7 +267,9 @@ func TestToolDownloadIdleTimeoutAndManualResume(t *testing.T) {
 			run := func() ([]byte, error) {
 				// Shorten only the test's idle interval; use the real curl, TLS,
 				// filesystem, checksum, automatic retries and manual continuation.
-				prelude := strings.Replace(ToolInstallPrelude(), "idle_timeout = 60", "idle_timeout = 0.5", 1)
+				// The idle clock starts before curl connects, so leave room for a
+				// loaded CI host to start curl and finish the TLS handshake.
+				prelude := strings.Replace(ToolInstallPrelude(), "idle_timeout = 60", "idle_timeout = 2", 1)
 				cmd := exec.CommandContext(t.Context(), "bash", "-c", prelude+`cage_download_tool "$DOWNLOAD_URL" "$DOWNLOAD_HASH" "$HOME/package"`)
 				cmd.Env = append(os.Environ(), "CAGE_SETUP_PROGRESS=1", "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "CURL_CA_BUNDLE="+ca, "DOWNLOAD_URL="+s.URL, fmt.Sprintf("DOWNLOAD_HASH=%x", hash), "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1")
 				return cmd.CombinedOutput()
@@ -432,12 +467,12 @@ func TestClaudeToolsUpdateRepairsExistingNPMPrefixWithoutReinstalling(t *testing
 			cmd := exec.Command("bash", "-c", ToolInstallPrelude()+`
 set -euo pipefail
 unset npm_config_prefix NPM_CONFIG_PREFIX npm_config_userconfig NPM_CONFIG_USERCONFIG
-export PREFIX=/usr npm_config_userconfig="$HOME/.npmrc" npm_config_globalconfig="$HOME/global-npmrc"
+export npm_config_userconfig="$HOME/.npmrc" npm_config_globalconfig="$HOME/global-npmrc"
 export PATH="$HOME/.local/bin:$PATH"
 package="$HOME/.local/lib/node_modules/@anthropic-ai/claude-code/bin"
 mkdir -p "$HOME/.local/bin" "$package"
 printf 'fund=false\n' > "$HOME/.npmrc"
-printf 'fetch-retries=1\n' > "$HOME/global-npmrc"
+printf 'prefix=/usr\nfetch-retries=1\n' > "$HOME/global-npmrc"
 printf '#!/bin/sh\nprintf "9.9.9 (Claude Code)\\n"\n' > "$package/claude.exe"
 chmod +x "$package/claude.exe"
 if [ "$TEST_INSTALL" = npm ]; then
@@ -459,7 +494,7 @@ test "$(npm prefix --global)" = /usr
 cage_install_tool claude
 cage_install_tool claude
 grep -qx 'fund=false' "$HOME/.npmrc"
-test "$(cat "$HOME/global-npmrc")" = 'fetch-retries=1'
+test "$(cat "$HOME/global-npmrc")" = $'prefix=/usr\nfetch-retries=1'
 if [ "$TEST_INSTALL" = npm ]; then
   grep -qx "prefix=$HOME/.local" "$HOME/.npmrc"
   test "$(npm prefix --global)" = "$HOME/.local"
@@ -605,6 +640,107 @@ printf 206
 	}
 }
 
+func TestStartClearsInheritedAccountComment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the start script runs in the Linux guest")
+	}
+	for _, test := range []struct{ comment, want string }{{"Host Person,,,", "usermod -c  worker\n"}, {"", ""}} {
+		dir := t.TempDir()
+		log := filepath.Join(dir, "calls")
+		// Stand-ins observe the account change without touching this machine's accounts.
+		for name, body := range map[string]string{
+			"id":     "#!/bin/sh\n[ \"$1\" = -un ] && echo worker\n",
+			"getent": fmt.Sprintf("#!/bin/sh\n[ \"$1 $2\" = 'passwd worker' ] && echo 'worker:x:1000:1000:%s:/home/worker:/bin/bash'\n", test.comment),
+			"sudo":   fmt.Sprintf("#!/bin/sh\n[ \"$1\" = usermod ] || exit 91\necho \"$*\" >> %q\n", log),
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+clearAccountComment+"printf continued")
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil || string(out) != "continued" {
+			t.Fatalf("%q: %v %s", test.comment, err, out)
+		}
+		calls, _ := os.ReadFile(log)
+		if string(calls) != test.want {
+			t.Fatalf("comment %q made calls %q", test.comment, calls)
+		}
+	}
+	if !strings.HasPrefix(componentStartScript(), clearAccountComment) {
+		t.Fatal("component start does not clear the account comment")
+	}
+}
+
+func TestGuestManifestInterruptedStartThenRetryPublishesManifest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the start script runs in the Linux guest")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 unavailable")
+	}
+	dir := t.TempDir()
+	etcDir := filepath.Join(dir, "etc")
+	if err := os.MkdirAll(etcDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(etcDir, "components.json")
+	if err := os.WriteFile(manifestPath, []byte(`{"protocol":1,"revision":"stale"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	started := filepath.Join(dir, "body-started")
+	interrupted := strings.ReplaceAll(markGuestStart("touch \"$STARTED_FLAG\"; sleep 30"), "/etc/claude-cage/", etcDir+"/")
+	cmd := exec.Command("bash", "-c", interrupted)
+	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "STARTED_FLAG="+started)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("guest start body did not begin")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	// The last manifest is kept, but the durable marker says it is not current.
+	if _, err := os.Stat(manifestPath); err != nil {
+		t.Fatalf("manifest removed by SIGKILL mid-start: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(etcDir, "components.updating")); err != nil {
+		t.Fatalf("interrupted start left no updating marker: %v", err)
+	}
+	retry := strings.ReplaceAll(markGuestStart("printf recovered"), "/etc/claude-cage/", etcDir+"/")
+	retryCmd := exec.Command("bash", "-c", retry)
+	retryCmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	if out, err := retryCmd.CombinedOutput(); err != nil {
+		t.Fatalf("retry after SIGKILL failed: %v %s", err, out)
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got GuestManifest
+	if err := json.Unmarshal(raw, &got); err != nil || !got.Current() {
+		t.Fatalf("republished manifest invalid: %q %v", raw, err)
+	}
+	entries, err := os.ReadDir(etcDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("unexpected temp files left in manifest dir: %v %v", entries, err)
+	}
+}
+
 func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the start script runs in the Linux guest")
@@ -715,9 +851,9 @@ func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%v %s", err, out)
 			}
-			// display-scale and browser-control.json: each rename is flushed.
-			if got := strings.Count(string(out), "dir-fsync "+etcDir+"\n"); got != 2 {
-				t.Fatalf("directory fsyncs %d, want 2: %s", got, out)
+			// display-scale, browser-control.json and desktop-downloads.json: each rename is flushed.
+			if got := strings.Count(string(out), "dir-fsync "+etcDir+"\n"); got != 3 {
+				t.Fatalf("directory fsyncs %d, want 3: %s", got, out)
 			}
 			raw, err := os.ReadFile(ctrlPath)
 			if err != nil {
@@ -737,8 +873,18 @@ func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 			if tc.wantToken != "" && got.Token != tc.wantToken {
 				t.Fatalf("valid token replaced: got %q want %q", got.Token, tc.wantToken)
 			}
-			if entries, _ := os.ReadDir(etcDir); len(entries) != 2 {
+			if entries, _ := os.ReadDir(etcDir); len(entries) != 3 {
 				t.Fatalf("temp files left in etcDir: %v", entries)
+			}
+			downloadsRaw, err := os.ReadFile(filepath.Join(etcDir, "desktop-downloads.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var downloadsCfg struct {
+				Workspace string `json:"workspace"`
+			}
+			if json.Unmarshal(downloadsRaw, &downloadsCfg) != nil || downloadsCfg.Workspace != "/work" {
+				t.Fatalf("unexpected desktop-downloads.json: %q", downloadsRaw)
 			}
 		})
 	}

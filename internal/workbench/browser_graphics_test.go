@@ -77,7 +77,7 @@ func TestBrowserGraphicsRejectUnknownBackendBeforeLaunch(t *testing.T) {
 	if err := writePrivate(filepath.Join(s.profile, "workbench.json"), input.Preferences); err != nil {
 		t.Fatal(err)
 	}
-	if err := StartGuestServices(context.Background(), s.configPath, cfg, io.Discard, io.Discard); err == nil || err.Error() != "不支持的浏览器图形后端" {
+	if err := StartGuestServices(context.Background(), s.configPath, io.Discard, io.Discard); err == nil || err.Error() != "不支持的浏览器图形后端" {
 		t.Fatalf("invalid saved backend: %v", err)
 	}
 }

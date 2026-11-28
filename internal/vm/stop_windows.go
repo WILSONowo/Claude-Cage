@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/lima-vm/lima/v2/pkg/limatype"
-	"github.com/lima-vm/lima/v2/pkg/limatype/filenames"
 	"github.com/lima-vm/lima/v2/pkg/store"
 	"golang.org/x/sys/windows"
 )
@@ -35,8 +34,11 @@ func stopInstance(ctx context.Context, inst *limatype.Instance) error {
 		if err != nil {
 			return err
 		}
-		if current.Status == limatype.StatusStopped {
+		switch evaluateWindowsStopPoll(current.Status, current.HostAgentPID, current.DriverPID, fromLima(current).Orphaned) {
+		case stopPollStopped:
 			return nil
+		case stopPollBrokenFail:
+			return fmt.Errorf("环境状态异常（%s），无法确认安全停止；请查看 hostagent 日志", current.Status)
 		}
 		select {
 		case <-ctx.Done():
@@ -147,7 +149,14 @@ func powerDownQEMU(ctx context.Context, dir, name string, pid int) error {
 func requestQEMUPowerdown(ctx context.Context, dir, name string) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, filenames.QMPSock))
+	var conn net.Conn
+	var err error
+	for _, candidate := range qmpSocketCandidatesWindows(dir) {
+		conn, err = (&net.Dialer{}).DialContext(ctx, "unix", candidate)
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		return err
 	}

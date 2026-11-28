@@ -72,7 +72,16 @@ func CorePath() (string, error) {
 			return filepath.Clean(p), nil
 		}
 	}
-	return "", errors.New("Cage 随附代理核心缺失，请重新安装完整应用；开发构建请运行 scripts/fetch-proxy-core.sh")
+	return "", missingCoreError(name, runtime.GOOS)
+}
+
+// missingCoreError names where CorePath looks, without the host path.
+func missingCoreError(name, goos string) error {
+	build := "源码构建请运行 make cage-core"
+	if goos == "windows" {
+		build = "源码构建请运行 scripts/build-windows.ps1"
+	}
+	return fmt.Errorf("Cage 随附代理核心缺失：%s 应与 cage 可执行文件位于同一目录，或位于其上级目录的 proxy-core 中；请重新安装完整应用，%s", name, build)
 }
 func Validate(ctx context.Context, profile string, s Store) error {
 	core, err := CorePath()
@@ -114,12 +123,20 @@ func Validate(ctx context.Context, profile string, s Store) error {
 	return nil
 }
 func API(ctx context.Context, profile, method, path string, body any, reply any) error {
+	return apiOnController(ctx, func() (string, error) { return controlSocketForDial(profile) }, method, path, body, reply)
+}
+
+func apiOnSocket(ctx context.Context, socketPath, method, path string, body any, reply any) error {
+	return apiOnController(ctx, func() (string, error) { return socketPath, nil }, method, path, body, reply)
+}
+
+func apiOnController(ctx context.Context, resolveSocket func() (string, error), method, path string, body any, reply any) error {
 	tr := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		socket, err := controlSocketForDial(profile)
+		socketPath, err := resolveSocket()
 		if err != nil {
 			return nil, &net.OpError{Op: "dial", Net: "unix", Err: err}
 		}
-		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", socket)
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", socketPath)
 	}}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
@@ -146,7 +163,7 @@ func apiWithClient(ctx context.Context, client *http.Client, method, path string
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return &coreError{status: res.StatusCode, stage: fmt.Sprintf("api.http-%d", res.StatusCode)}
+		return &coreError{stage: fmt.Sprintf("api.http-%d", res.StatusCode), status: res.StatusCode}
 	}
 	if reply != nil {
 		if err := json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(reply); err != nil {
@@ -176,7 +193,7 @@ func DelayError(err error) error {
 	case core.status == http.StatusGatewayTimeout || core.status == http.StatusRequestTimeout || errors.Is(err, context.DeadlineExceeded):
 		return errors.New("本次测速超时")
 	case core.status == http.StatusServiceUnavailable:
-		return errors.New("本次未测得延迟，请重试")
+		return errors.New("本次未测得延迟：连接节点或上游代理时出错")
 	case core.status != 0:
 		return fmt.Errorf("测速失败：代理核心返回 HTTP %d", core.status)
 	case strings.HasPrefix(core.stage, "api.transport"):
@@ -208,6 +225,9 @@ func runningStageError(err error) string {
 		}
 		return core.stage
 	}
+	if errors.Is(err, ErrLocalProxyNode) {
+		return "route.local_node"
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timeout"
 	}
@@ -215,10 +235,27 @@ func runningStageError(err error) string {
 }
 
 func checkRunning(ctx context.Context, profile string, s Store) error {
+	if _, err := s.Route(); err != nil {
+		return err
+	}
 	return checkRunningWithAPI(ctx, profile, s, API)
 }
 
-func checkRunningWithAPI(ctx context.Context, profile string, s Store, api func(context.Context, string, string, string, any, any) error) error {
+type coreRequest func(context.Context, string, string, string, any, any) error
+
+func checkRunningWithAPI(ctx context.Context, profile string, s Store, request coreRequest) error {
+	bound, err := BoundInterface(filepath.Join(Dir(profile), "config.yaml"))
+	if err != nil || bound == "" {
+		return &coreError{stage: "readiness.bound-interface", err: err}
+	}
+	return checkCoreState(ctx, profile, bound, s, request)
+}
+
+func checkRunningSocket(ctx context.Context, socketPath, bound string, s Store) error {
+	return checkCoreState(ctx, socketPath, bound, s, apiOnSocket)
+}
+
+func checkCoreState(ctx context.Context, endpoint, bound string, s Store, request coreRequest) error {
 	var cfg struct {
 		Port         int    `json:"mixed-port"`
 		Interface    string `json:"interface-name"`
@@ -227,11 +264,7 @@ func checkRunningWithAPI(ctx context.Context, profile string, s Store, api func(
 	var group struct {
 		Now string `json:"now"`
 	}
-	bound, err := BoundInterface(filepath.Join(Dir(profile), "config.yaml"))
-	if err != nil || bound == "" {
-		return &coreError{stage: "readiness.bound-interface", err: err}
-	}
-	if err := api(ctx, profile, "GET", "/configs", nil, &cfg); err != nil {
+	if err := request(ctx, endpoint, "GET", "/configs", nil, &cfg); err != nil {
 		return &coreError{stage: "readiness.configs", err: err}
 	}
 	if cfg.Port != s.Port {
@@ -243,17 +276,48 @@ func checkRunningWithAPI(ctx context.Context, profile string, s Store, api func(
 	if !cfg.UnifiedDelay {
 		return &coreError{stage: "readiness.unified-delay"}
 	}
-	if err := api(ctx, profile, "GET", "/proxies/"+Group, nil, &group); err != nil {
+	if err := request(ctx, endpoint, "GET", "/proxies/"+Group, nil, &group); err != nil {
 		return &coreError{stage: "readiness.group", err: err}
 	}
 	if group.Now != s.Selected {
 		return &coreError{stage: "readiness.selection"}
+	}
+	if s.HasRelayGroups() {
+		hops, err := s.ResolveRoute()
+		if err != nil {
+			return err
+		}
+		for _, hop := range hops {
+			if hop.Relay == nil {
+				continue
+			}
+			var relayGroup struct {
+				Type string   `json:"type"`
+				All  []string `json:"all"`
+			}
+			if err := request(ctx, endpoint, "GET", "/proxies/"+hop.GroupName, nil, &relayGroup); err != nil {
+				return &coreError{stage: "readiness.relay-group", err: err}
+			}
+			if !relayGroupMatches(relayGroup.Type, relayGroup.All, hop) {
+				return &coreError{stage: "readiness.relay-group"}
+			}
+		}
 	}
 	return nil
 }
 func label(profile string) string {
 	h := sha256.Sum256([]byte(profile))
 	return fmt.Sprintf("local.claude-cage.managed-proxy.%x", h[:8])
+}
+
+// coreReadyTimeout matches Linux and Windows; a freshly signed core can take
+// several seconds on its first launch.
+const coreReadyTimeout = 15 * time.Second
+
+// launchdStartArgs registers the per-profile job and then starts that job.
+func launchdStartArgs(uid int, label, plist string) (bootstrap, kickstart []string) {
+	domain := "gui/" + strconv.Itoa(uid)
+	return []string{"bootstrap", domain, plist}, []string{"kickstart", domain + "/" + label}
 }
 func servicePath(profile string) string { return filepath.Join(Dir(profile), "managed-service.plist") }
 func Stop(profile string) error {
@@ -279,6 +343,9 @@ func Stop(profile string) error {
 	return nil
 }
 func Start(ctx context.Context, profile string, s Store) error {
+	if _, err := s.Route(); err != nil {
+		return err
+	}
 	if runtime.GOOS == "windows" {
 		return startWindowsCore(ctx, profile, s)
 	}
@@ -344,12 +411,19 @@ func Start(ctx context.Context, profile string, s Store) error {
 	if err = Write(servicePath(profile), []byte(plist)); err != nil {
 		return err
 	}
-	if exec.CommandContext(ctx, "launchctl", "bootstrap", "gui/"+strconv.Itoa(os.Getuid()), servicePath(profile)).Run() != nil {
+	bootstrap, kickstart := launchdStartArgs(os.Getuid(), label(profile), servicePath(profile))
+	if exec.CommandContext(ctx, "launchctl", bootstrap...).Run() != nil {
 		return errors.New("无法启动 Cage 自带代理核心")
+	}
+	// RunAtLoad is only a request: a GUI domain in on-demand-only mode keeps
+	// the job pending. Start it explicitly; without -k a running job is kept.
+	// The readiness wait below still decides whether the core is usable.
+	if err := exec.CommandContext(ctx, "launchctl", kickstart...).Run(); err != nil {
+		diagnostics.Log("warn", "proxy", "launchd kickstart failed; waiting for RunAtLoad")
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	deadline := time.NewTimer(10 * time.Second)
+	deadline := time.NewTimer(coreReadyTimeout)
 	defer deadline.Stop()
 	for {
 		select {

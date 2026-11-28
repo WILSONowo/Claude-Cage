@@ -126,7 +126,7 @@ func TestHTTPOnlyEnvironmentKeepsHTTPSSystemProxy(t *testing.T) {
 	}
 }
 
-func TestHostDownloadSubprocessKeepsCapturedProxyAfterGuestSanitization(t *testing.T) {
+func TestHostDownloadTransportKeepsCapturedProxyAfterGuestSanitization(t *testing.T) {
 	environment.Lock()
 	previous := environment.config
 	environment.config = nil
@@ -144,12 +144,20 @@ func TestHostDownloadSubprocessKeepsCapturedProxyAfterGuestSanitization(t *testi
 	t.Setenv("HTTP_PROXY", "")
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
-	got := strings.Join(DownloadEnvironment(), "\n")
-	if !strings.Contains(got, "HTTPS_PROXY=http://127.0.0.1:7896") || !strings.Contains(got, "NO_PROXY=skip.invalid") {
-		t.Fatalf("host subprocess lost captured proxy settings: %s", got)
+	transport := NewTransport()
+	defer transport.CloseIdleConnections()
+	for _, tc := range []struct{ host, want string }{{"example.invalid", "http://127.0.0.1:7896"}, {"skip.invalid", ""}} {
+		req, err := http.NewRequest("GET", "https://"+tc.host, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy, err := transport.Proxy(req)
+		if err != nil || (proxy == nil && tc.want != "") || (proxy != nil && proxy.String() != tc.want) {
+			t.Fatalf("%s: proxy=%v, err=%v", tc.host, proxy, err)
+		}
 	}
 	if os.Getenv("HTTPS_PROXY") != "" {
-		t.Fatal("host settings were restored into the guest process environment")
+		t.Fatal("host proxy leaked into guest process environment")
 	}
 }
 

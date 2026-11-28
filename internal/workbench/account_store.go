@@ -12,10 +12,13 @@ import (
 	"image"
 	_ "image/jpeg"
 	"image/png"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -25,8 +28,10 @@ import (
 )
 
 type accountRecord struct {
-	Recovery              *accountRecovery         `json:"recovery,omitempty"`
-	MacLogin              *macAccountEnvelope      `json:"mac_login,omitempty"`
+	Recovery *accountRecovery `json:"recovery,omitempty"`
+	// MacLogin is the sealed login of the removed macOS guest. It is carried
+	// through every rewrite unread, so an existing record loses nothing.
+	MacLogin              json.RawMessage          `json:"mac_login,omitempty"`
 	TrustedDevice         string                   `json:"trusted_device,omitempty"`
 	TrustedUnlock         *accountDevice           `json:"trusted_unlock,omitempty"`
 	Version               int                      `json:"version"`
@@ -40,7 +45,6 @@ type accountRecord struct {
 }
 
 type localAccount struct {
-	macSync        sync.Mutex
 	mu             sync.Mutex
 	path           string
 	record         *accountRecord
@@ -54,14 +58,6 @@ type localAccount struct {
 
 type accountView struct {
 	RecoveryReady         bool              `json:"recovery_ready"`
-	MacOSAccountHost      bool              `json:"macos_account_host,omitempty"`
-	MacOSCredentialsReady bool              `json:"macos_credentials_ready,omitempty"`
-	MacOSPasswordShared   bool              `json:"macos_password_shared,omitempty"`
-	MacOSUsernameBound    bool              `json:"macos_username_bound,omitempty"`
-	MacOSPasswordPending  bool              `json:"macos_password_pending,omitempty"`
-	MacOSGuestUser        string            `json:"macos_guest_user,omitempty"`
-	InitialMacSetup       bool              `json:"initial_mac_setup,omitempty"`
-	GuestSystem           string            `json:"guest_system,omitempty"`
 	TrustedLocal          bool              `json:"trusted_local,omitempty"`
 	TrustedLogin          bool              `json:"trusted_login,omitempty"`
 	Exists                bool              `json:"exists"`
@@ -129,12 +125,27 @@ func validAccountPassword(password string) error {
 	return nil
 }
 
+var accountCleanupPending atomic.Bool
+
+func accountWrappingKey(password string, salt []byte) []byte {
+	key := argon2.IDKey([]byte(password), salt, 3, 64*1024, 2, 32)
+	// Give the Argon2 workers time to exit before reclaiming their 64 MiB
+	// workspace. A password change can derive several keys in one request.
+	if accountCleanupPending.CompareAndSwap(false, true) {
+		time.AfterFunc(time.Second, func() {
+			accountCleanupPending.Store(false)
+			debug.FreeOSMemory()
+		})
+	}
+	return key
+}
+
 func sealAccountKey(record *accountRecord, password string, key []byte) error {
 	record.Salt = make([]byte, 16)
 	if _, err := rand.Read(record.Salt); err != nil {
 		return err
 	}
-	derived := argon2.IDKey([]byte(password), record.Salt, 3, 64*1024, 2, 32)
+	derived := accountWrappingKey(password, record.Salt)
 	defer clear(derived)
 	block, err := aes.NewCipher(derived)
 	if err != nil {
@@ -157,7 +168,7 @@ func openAccountKey(record *accountRecord, password string) ([]byte, error) {
 	if len(password) > 1024 {
 		return nil, errors.New("密码不正确")
 	}
-	derived := argon2.IDKey([]byte(password), record.Salt, 3, 64*1024, 2, 32)
+	derived := accountWrappingKey(password, record.Salt)
 	defer clear(derived)
 	block, _ := aes.NewCipher(derived)
 	aead, _ := cipher.NewGCM(block)
@@ -180,16 +191,6 @@ func (a *localAccount) viewFor(desktop bool) accountView {
 	v.DeviceBinding = fmtAccountBinding(a.path)
 	if a.record != nil {
 		v.RecoveryReady = a.record.Recovery != nil
-		v.MacOSPasswordShared = a.record.MacLogin != nil
-		if a.record.MacLogin != nil && v.Unlocked {
-			if login, err := a.openMacAccount(); err == nil {
-				v.MacOSCredentialsReady = true
-				v.MacOSUsernameBound = len(login.Guests) != 0
-				for _, guest := range login.Guests {
-					v.MacOSPasswordPending = v.MacOSPasswordPending || guest.Password != login.Password || guest.PendingPassword != ""
-				}
-			}
-		}
 		v.TrustedLocal = a.record.TrustedDevice != ""
 		v.TrustedLogin = a.record.TrustedUnlock != nil
 		v.Username = a.record.Username
@@ -239,6 +240,23 @@ func (a *localAccount) accessStateFor(desktop, pairedPhone bool) (context.Contex
 	return a.epoch, accountAccessLocked
 }
 
+func (a *localAccount) exists() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.record != nil
+}
+
+// markMissingAccount lets a client tell a first run from a locked account:
+// both answer 423, but only an existing account can be unlocked.
+func (a *localAccount) markMissingAccount(w http.ResponseWriter) {
+	if !a.exists() {
+		w.Header().Set("X-Cage-Recovery", accountMissingRecovery)
+	}
+}
+
 func (a *localAccount) desktopOnlyMobileMessage() string {
 	if a == nil {
 		return "Cage 已锁定，请先登录"
@@ -278,17 +296,12 @@ func (a *localAccount) lock() {
 }
 
 func (a *localAccount) create(name, password, avatar string) error {
-	_, err := a.createAccount(name, password, avatar, false)
+	_, err := a.createAccount(name, password, avatar)
 	return err
 }
 
-func (a *localAccount) createAccount(name, password, avatar string, mac bool) (string, error) {
+func (a *localAccount) createAccount(name, password, avatar string) (string, error) {
 	name = strings.TrimSpace(name)
-	if mac {
-		if err := validMacAccount(name, password); err != nil {
-			return "", err
-		}
-	}
 	if err := validAccountName(name); err != nil {
 		return "", err
 	}
@@ -312,11 +325,6 @@ func (a *localAccount) createAccount(name, password, avatar string, mac bool) (s
 	record := &accountRecord{Version: 1, Username: name, Avatar: normalized}
 	if err = sealAccountKey(record, password, key); err != nil {
 		return "", err
-	}
-	if mac {
-		if err = sealMacAccount(record, key, macAccountData{Password: password}); err != nil {
-			return "", err
-		}
 	}
 	recoveryKey, err := newAccountRecovery(record, key)
 	if err != nil {
@@ -367,18 +375,6 @@ func (a *localAccount) updateProfile(name, avatar string) error {
 	if len(a.key) != 32 {
 		return errors.New("请先解锁 Cage")
 	}
-	if a.record.MacLogin != nil && name != a.record.Username {
-		login, err := a.openMacAccount()
-		if err != nil {
-			return err
-		}
-		if len(login.Guests) != 0 {
-			return errors.New("用户名已用于 macOS 客机，保留该名称以继续使用原账户和文件")
-		}
-		if err := validMacAccount(name, login.Password); err != nil {
-			return err
-		}
-	}
 	record := *a.record
 	record.Username = name
 	record.Avatar = normalized
@@ -393,8 +389,6 @@ func (a *localAccount) changePassword(oldPassword, newPassword string) error {
 	if err := validAccountPassword(newPassword); err != nil {
 		return err
 	}
-	a.macSync.Lock()
-	defer a.macSync.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(a.key) != 32 {
@@ -409,7 +403,7 @@ func (a *localAccount) changePassword(oldPassword, newPassword string) error {
 		return err
 	}
 	defer clear(key)
-	record, err := a.passwordRecord(key, newPassword, false)
+	record, err := a.passwordRecord(key, newPassword)
 	if err != nil {
 		return err
 	}
@@ -422,33 +416,9 @@ func (a *localAccount) changePassword(oldPassword, newPassword string) error {
 }
 
 // Caller holds mu. Recovery supplies the original data key without unlocking
-// the workspace. Keep any in-flight macOS target until it is confirmed.
-func (a *localAccount) passwordRecord(key []byte, newPassword string, recovering bool) (*accountRecord, error) {
+// the workspace.
+func (a *localAccount) passwordRecord(key []byte, newPassword string) (*accountRecord, error) {
 	record := *a.record
-	if record.MacLogin != nil {
-		login, err := openMacAccountKey(&record, key)
-		if err != nil {
-			return nil, err
-		}
-		if err = validMacAccount(record.Username, newPassword); err != nil {
-			return nil, err
-		}
-		for id, guest := range login.Guests {
-			if guest.Password != login.Password || guest.PendingPassword != "" {
-				if !recovering {
-					return nil, errors.New("客机密码仍待同步，请先启动 macOS 客机并完成同步后再改密")
-				}
-				if guest.PendingPassword == "" {
-					guest.PendingPassword = login.Password
-					login.Guests[id] = guest
-				}
-			}
-		}
-		login.Password = newPassword
-		if err = sealMacAccount(&record, key, login); err != nil {
-			return nil, err
-		}
-	}
 	if err := sealAccountKey(&record, newPassword, key); err != nil {
 		return nil, err
 	}

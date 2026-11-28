@@ -20,14 +20,14 @@ import (
 type baseProvisioningKey struct{}
 
 type baseProvisioningWatch struct {
-	interval, limit time.Duration
-	sample          func(context.Context, *limatype.Instance) (int64, bool)
+	interval time.Duration
+	sample   func(context.Context, *limatype.Instance) (int64, bool)
 }
 
 // WithLinuxBaseProvisioning allows a base template's first Linux boot to keep
 // fetching packages. Ordinary starts use the normal hostagent timeout.
 func WithLinuxBaseProvisioning(ctx context.Context) context.Context {
-	return context.WithValue(ctx, baseProvisioningKey{}, baseProvisioningWatch{30 * time.Second, time.Hour, aptPartialBytes})
+	return context.WithValue(ctx, baseProvisioningKey{}, baseProvisioningWatch{30 * time.Second, aptPartialBytes})
 }
 
 // APT may spend minutes on a single index without writing a cloud-init log
@@ -51,51 +51,38 @@ func aptPartialBytes(ctx context.Context, inst *limatype.Instance) (int64, bool)
 	return n, err == nil && n >= 0
 }
 
-func hostAgentWatchContext(parent context.Context, inst *limatype.Instance, progress <-chan struct{}) (context.Context, context.CancelFunc) {
-	idle := watchHostAgentTimeout(parent)
+func hostAgentWatchContext(parent context.Context, inst *limatype.Instance) (context.Context, func(bool), func() bool, context.CancelFunc) {
+	limit := watchHostAgentTimeout(parent)
+	deadline, stop := context.WithTimeoutCause(parent, limit, fmt.Errorf("环境启动超过 %s: %w", limit, context.DeadlineExceeded))
+	ctx, touch, expired := withIdleDeadline(deadline, watchHostAgentIdleTimeout(parent))
 	policy, enabled := parent.Value(baseProvisioningKey{}).(baseProvisioningWatch)
-	if !enabled || inst.Config.OS == nil || *inst.Config.OS != limatype.LINUX {
-		return context.WithTimeout(parent, idle)
+	if !enabled || watchHostAgentIdleTimeout(parent) <= 0 || inst.Config == nil || inst.Config.OS == nil || *inst.Config.OS != limatype.LINUX {
+		return ctx, touch, expired, func() { stop(); touch(false) }
 	}
-	deadline, stopDeadline := context.WithTimeoutCause(parent, policy.limit,
-		fmt.Errorf("Linux 基础环境初始化超过 %s: %w", policy.limit, context.DeadlineExceeded))
-	ctx, cancel := context.WithCancelCause(deadline)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticks := time.NewTicker(policy.interval)
-		defer ticks.Stop()
-		idleTimer := time.NewTimer(idle)
-		defer idleTimer.Stop()
+		ticker := time.NewTicker(policy.interval)
+		defer ticker.Stop()
 		var previous int64 = -1
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-progress:
-				idleTimer.Reset(idle)
-			case <-idleTimer.C:
-				cancel(fmt.Errorf("Linux 基础环境未就绪，连续 %s 没有观察到 cloud-init 输出或 APT 下载进度: %w", idle, context.DeadlineExceeded))
-				return
-			case <-ticks.C:
-				probe, stop := context.WithTimeout(ctx, 5*time.Second)
+			case <-ticker.C:
+				probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 				n, ok := policy.sample(probe, inst)
-				stop()
+				cancel()
 				if !ok {
 					continue
 				}
-				changed := previous >= 0 && n != previous && n > 0
-				previous = n
-				if changed {
-					idleTimer.Reset(idle)
+				if previous >= 0 && n > 0 && n != previous {
+					touch(true)
 					logrus.Infof("正在下载 Linux 基础依赖，APT 临时文件合计 %d 字节", n)
 				}
+				previous = n
 			}
 		}
 	}()
-	return ctx, func() {
-		cancel(context.Canceled)
-		stopDeadline()
-		<-done
-	}
+	return ctx, touch, expired, func() { stop(); <-done; touch(false) }
 }

@@ -4,7 +4,6 @@ package workbench
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -39,6 +38,17 @@ func TestCLIChannelProtocol(t *testing.T) {
 	}
 }
 
+func TestTerminalJobControl(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	cmd := exec.Command(python, "-I", "terminal_job_test.py")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("terminal job control: %v\n%s", err, output)
+	}
+}
+
 func TestCLIChannelCommandFitsWindows(t *testing.T) {
 	// Leave room in CreateProcessW's 32767 UTF-16 limit for SSH paths and the
 	// login-shell quoting around this command.
@@ -70,7 +80,7 @@ func TestSharedSendReceiptSurvivesReadFailure(t *testing.T) {
 	}
 	// Keep the real host SSH/bootstrap/RPC path; replace only the guest
 	// operation boundary to lose the read immediately after an admitted send.
-	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", fmt.Sprintf("%x.py", sha256.Sum256([]byte(cliChannelHelper+cliResumePrompt+claudeAccountResumePrompt))))
+	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", cliChannelDigest()+".py")
 	if err = os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +227,7 @@ func TestDiscoveryRunningStateUpdatesCatalogAndClearsMissingHistory(t *testing.T
 	}
 	// Keep the host bootstrap and SSH path; substitute the guest's observation.
 	observation := filepath.Join(home, "observation.json")
-	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", fmt.Sprintf("%x.py", sha256.Sum256([]byte(cliChannelHelper+cliResumePrompt+claudeAccountResumePrompt))))
+	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", cliChannelDigest()+".py")
 	if err := os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -244,105 +254,8 @@ func TestDiscoveryRunningStateUpdatesCatalogAndClearsMissingHistory(t *testing.T
 	}
 }
 
-func sharedCLIWorkbench(t *testing.T) (*Server, string, *atomic.Bool) {
-	t.Helper()
-	binary, flags := os.Getenv("CAGE_TEST_CLAUDE_CLI"), os.Getenv("CAGE_TEST_CHANNEL_FEATURES")
-	if runtime.GOOS != "darwin" || !filepath.IsAbs(binary) || !filepath.IsAbs(flags) {
-		t.Skip("set CAGE_TEST_CLAUDE_CLI and CAGE_TEST_CHANNEL_FEATURES on macOS for the isolated interactive CLI test")
-	}
-	features, err := os.ReadFile(flags)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var booleans map[string]bool
-	if err := json.Unmarshal(features, &booleans); err != nil {
-		t.Fatal(err)
-	}
-	s := testServer(t)
-	home, _ := filepath.EvalSymlinks(t.TempDir())
-	project, _ := filepath.EvalSymlinks(t.TempDir())
-	s.ready = true
-	s.preferences.Workspace = project
-	if err := writePrivate(filepath.Join(s.profile, "environment.json"), map[string]string{"directory": project}); err != nil {
-		t.Fatal(err)
-	}
-	bin := filepath.Join(home, "bin")
-	if err := os.Mkdir(bin, 0700); err != nil {
-		t.Fatal(err)
-	}
-	actual, _ := filepath.EvalSymlinks(binary)
-	personal, _ := os.UserHomeDir()
-	quote := func(value string) string { b, _ := json.Marshal(value); return string(b) }
-	policy := "(version 1)(allow default)(deny mach-lookup)(deny file-read-data (subpath " + quote(personal) + ") (subpath \"/Library/Keychains\"))(allow file-read* (literal " + quote(actual) + "))(deny network-outbound)(allow network-outbound (remote ip \"localhost:*\"))"
-	debug := filepath.Join(home, "cli-debug.log")
-	t.Cleanup(func() {
-		if t.Failed() {
-			if data, err := os.ReadFile(debug); err == nil {
-				if len(data) > 16000 {
-					data = data[len(data)-16000:]
-				}
-				t.Log(string(data))
-			}
-		}
-	})
-	shim := "#!/bin/sh\nexec /usr/bin/sandbox-exec -p " + shellescape.Quote(policy) + " " + shellescape.Quote(actual) + " --debug-file " + shellescape.Quote(debug) + " --model sonnet --permission-mode manual \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(shim), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(t.Name(), "CCS") {
-		// Exercise the profile dispatch boundary with a deterministic dispatcher;
-		// the interactive process and Channels remain the genuine CLI.
-		if err := os.WriteFile(filepath.Join(bin, "ccs"), []byte("#!/bin/sh\n[ \"$1\" = cage-fixture ] || exit 1\nshift\nexec claude \"$@\"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-		s.preferences.ClaudeTerminalCommand = "ccs cage-fixture"
-	}
-	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("export PATH="+shellescape.Quote(bin)+":/usr/bin:/bin\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	key := "sk-ant-local-channel-test"
-	config := map[string]any{"hasCompletedOnboarding": true, "theme": "dark", "cachedGrowthBookFeatures": booleans,
-		"cachedGrowthBookFeaturesAt": time.Now().UnixMilli(), "customApiKeyResponses": map[string]any{"approved": []string{key[len(key)-20:]}, "rejected": []string{}},
-		"projects": map[string]any{project: map[string]bool{"hasTrustDialogAccepted": true}}}
-	if t.Name() == "TestSharedTerminalUntrustedProject" {
-		delete(config, "projects")
-	}
-	for _, path := range []string{filepath.Join(home, ".claude.json"), filepath.Join(home, ".claude", ".claude.json")} {
-		if err := writePrivate(path, config); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var resumed atomic.Bool
-	model := mobileTestModel(t, &resumed)
-	t.Cleanup(model.Close)
-	mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin", "CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude"),
-		"ANTHROPIC_API_KEY=" + key, "ANTHROPIC_BASE_URL=" + model.URL, "DISABLE_AUTOUPDATER=1", "TERM=xterm-256color",
-		"HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost"})
-	// The local SSH stand-in must reap its CLI and hook children before the
-	// isolated home is removed. Closing the host PTY only waits for local SSH.
-	t.Cleanup(func() {
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			output, _ := exec.Command("pgrep", "-f", regexp.QuoteMeta(home)).Output()
-			if len(strings.TrimSpace(string(output))) == 0 {
-				return
-			}
-			for _, value := range strings.Fields(string(output)) {
-				pid, err := strconv.Atoi(value)
-				if err == nil && pid > 0 {
-					child, _ := os.FindProcess(pid)
-					_ = child.Kill()
-					_ = child.Release()
-				}
-			}
-			time.Sleep(30 * time.Millisecond)
-		}
-		t.Error("isolated CLI children did not exit")
-	})
-	t.Cleanup(s.terminals.closeAll)
-	return s, project, &resumed
-}
-
+// Session lists reuse a discovery for a few seconds; a write request, a
+// finished terminal or the reuse limit makes the next list observe the guest.
 func TestCachedDiscoveryReuseIsBoundedAndInvalidatedByWrites(t *testing.T) {
 	s, id, project := metadataFixture(t)
 	home, _ := filepath.EvalSymlinks(t.TempDir())
@@ -355,7 +268,7 @@ func TestCachedDiscoveryReuseIsBoundedAndInvalidatedByWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	observation := filepath.Join(home, "observation.json")
-	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", fmt.Sprintf("%x.py", sha256.Sum256([]byte(cliChannelHelper+cliResumePrompt+claudeAccountResumePrompt))))
+	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", cliChannelDigest()+".py")
 	if err := os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -365,9 +278,11 @@ func TestCachedDiscoveryReuseIsBoundedAndInvalidatedByWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.ready = true
+	title := "first title"
+	paused := false
 	observe := func(running bool) {
 		t.Helper()
-		found := []terminalConversation{{CLIID: record.CLIID, Workspace: guestPath(project), Config: filepath.Join(home, ".claude"), Running: running}}
+		found := []terminalConversation{{CLIID: record.CLIID, Title: title, Workspace: guestPath(project), Config: filepath.Join(home, ".claude"), Running: running, Paused: paused}}
 		if err := writePrivate(observation, found); err != nil {
 			t.Fatal(err)
 		}
@@ -392,6 +307,11 @@ func TestCachedDiscoveryReuseIsBoundedAndInvalidatedByWrites(t *testing.T) {
 	if !list(true) || guestCalls() != 1 {
 		t.Fatal("first list did not observe the guest")
 	}
+	recordPath := mobileRecordPath(s.profile, id)
+	stamp := time.Unix(1000000000, 0)
+	if err := os.Chtimes(recordPath, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
 	observe(false)
 	if !list(true) || guestCalls() != 1 {
 		t.Fatal("a list within the reuse window ran discovery again")
@@ -399,10 +319,17 @@ func TestCachedDiscoveryReuseIsBoundedAndInvalidatedByWrites(t *testing.T) {
 	if list(false) || guestCalls() != 2 {
 		t.Fatal("an uncached discovery reused an earlier result")
 	}
+	if info, err := os.Stat(recordPath); err != nil || !info.ModTime().Equal(stamp) {
+		t.Fatalf("a live running-state change rewrote unchanged durable metadata: %v, %v", info, err)
+	}
+	title = "renamed in Claude"
 	observe(true)
 	s.invalidateConversationDiscovery() // as any POST, PUT or DELETE request does
 	if !list(true) || guestCalls() != 3 {
 		t.Fatal("a write request did not invalidate the reused discovery")
+	}
+	if saved, err := s.mobileCLI.record(s.profile, id); err != nil || saved.Title != title {
+		t.Fatalf("updated title was not persisted: %v, %v", saved, err)
 	}
 	observe(false)
 	s.terminals.exits.Add(1)
@@ -415,6 +342,24 @@ func TestCachedDiscoveryReuseIsBoundedAndInvalidatedByWrites(t *testing.T) {
 	s.conversationMu.Unlock()
 	if !list(true) || guestCalls() != 5 {
 		t.Fatal("a discovery was reused past its limit")
+	}
+	beforePause, err := s.mobileCLI.record(s.profile, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused = true
+	observe(true)
+	list(false)
+	saved, err := s.mobileCLI.record(s.profile, id)
+	if err != nil || !saved.Paused || saved.Revision != beforePause.Revision+1 {
+		t.Fatalf("the pause transition was not persisted once: %+v, %v", saved, err)
+	}
+	if err := os.Chtimes(recordPath, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	list(false)
+	if info, err := os.Stat(recordPath); err != nil || !info.ModTime().Equal(stamp) {
+		t.Fatalf("rediscovering the same paused session rewrote its record: %v, %v", info, err)
 	}
 	// Writes through the HTTP handler invalidate as well.
 	before := s.conversationGeneration.Load()
@@ -430,7 +375,7 @@ func TestTerminalViewReusesUnchangedGuestView(t *testing.T) {
 	s, id, project := metadataFixture(t)
 	home, _ := filepath.EvalSymlinks(t.TempDir())
 	mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=/usr/bin:/bin:/usr/local/bin"})
-	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", fmt.Sprintf("%x.py", sha256.Sum256([]byte(cliChannelHelper+cliResumePrompt+claudeAccountResumePrompt))))
+	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", cliChannelDigest()+".py")
 	if err := os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -508,6 +453,109 @@ func installClaudeTestHelpers(t *testing.T, bin string) {
 		}
 	}
 }
+
+func sharedCLIWorkbench(t *testing.T) (*Server, string, *atomic.Bool) {
+	t.Helper()
+	binary, flags := os.Getenv("CAGE_TEST_CLAUDE_CLI"), os.Getenv("CAGE_TEST_CHANNEL_FEATURES")
+	if runtime.GOOS != "darwin" || !filepath.IsAbs(binary) || !filepath.IsAbs(flags) {
+		t.Skip("set CAGE_TEST_CLAUDE_CLI and CAGE_TEST_CHANNEL_FEATURES on macOS for the isolated interactive CLI test")
+	}
+	features, err := os.ReadFile(flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var booleans map[string]bool
+	if err := json.Unmarshal(features, &booleans); err != nil {
+		t.Fatal(err)
+	}
+	s := testServer(t)
+	home, _ := filepath.EvalSymlinks(t.TempDir())
+	project, _ := filepath.EvalSymlinks(t.TempDir())
+	s.ready = true
+	s.preferences.Workspace = project
+	if err := writePrivate(filepath.Join(s.profile, "environment.json"), map[string]string{"directory": project}); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(home, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	installClaudeTestHelpers(t, bin)
+	actual, _ := filepath.EvalSymlinks(binary)
+	personal, _ := os.UserHomeDir()
+	quote := func(value string) string { b, _ := json.Marshal(value); return string(b) }
+	policy := "(version 1)(allow default)(deny mach-lookup)(deny file-read-data (subpath " + quote(personal) + ") (subpath \"/Library/Keychains\"))(allow file-read* (literal " + quote(actual) + "))(deny network-outbound)(allow network-outbound (remote ip \"localhost:*\"))"
+	debug := filepath.Join(home, "cli-debug.log")
+	t.Cleanup(func() {
+		if t.Failed() {
+			if data, err := os.ReadFile(debug); err == nil {
+				if len(data) > 16000 {
+					data = data[len(data)-16000:]
+				}
+				t.Log(string(data))
+			}
+		}
+	})
+	shim := "#!/bin/sh\nexec /usr/bin/sandbox-exec -p " + shellescape.Quote(policy) + " " + shellescape.Quote(actual) + " --debug-file " + shellescape.Quote(debug) + " --model sonnet --permission-mode manual \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(shim), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(t.Name(), "CCS") {
+		// Exercise the profile dispatch boundary with a deterministic dispatcher;
+		// the interactive process and Channels remain the genuine CLI.
+		if err := os.WriteFile(filepath.Join(bin, "ccs"), []byte("#!/bin/sh\n[ \"$1\" = cage-fixture ] || exit 1\nshift\nexec claude \"$@\"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		s.preferences.ClaudeTerminalCommand = "ccs cage-fixture"
+	}
+	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("export PATH="+shellescape.Quote(bin)+":/usr/bin:/bin\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	key := "sk-ant-local-channel-test"
+	config := map[string]any{"hasCompletedOnboarding": true, "theme": "dark", "cachedGrowthBookFeatures": booleans,
+		"cachedGrowthBookFeaturesAt": time.Now().UnixMilli(), "customApiKeyResponses": map[string]any{"approved": []string{key[len(key)-20:]}, "rejected": []string{}},
+		"projects": map[string]any{project: map[string]bool{"hasTrustDialogAccepted": true}}}
+	if t.Name() == "TestSharedTerminalUntrustedProject" {
+		delete(config, "projects")
+	}
+	for _, path := range []string{filepath.Join(home, ".claude.json"), filepath.Join(home, ".claude", ".claude.json")} {
+		if err := writePrivate(path, config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var resumed atomic.Bool
+	model := mobileTestModel(t, &resumed)
+	t.Cleanup(model.Close)
+	mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin", "CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude"),
+		"ANTHROPIC_API_KEY=" + key, "ANTHROPIC_BASE_URL=" + model.URL, "DISABLE_AUTOUPDATER=1", "TERM=xterm-256color",
+		"HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost"})
+	// The local SSH stand-in must reap its CLI and hook children before the
+	// isolated home is removed. Closing the host PTY only waits for local SSH.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			output, _ := exec.Command("pgrep", "-f", regexp.QuoteMeta(home)).Output()
+			if len(strings.TrimSpace(string(output))) == 0 {
+				return
+			}
+			for _, value := range strings.Fields(string(output)) {
+				pid, err := strconv.Atoi(value)
+				if err == nil && pid > 0 {
+					child, _ := os.FindProcess(pid)
+					_ = child.Kill()
+					_ = child.Release()
+				}
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Error("isolated CLI children did not exit")
+	})
+	t.Cleanup(s.terminals.closeAll)
+	return s, project, &resumed
+}
+
+// A view whose guest inputs are unchanged reuses the last full view instead
+// of transferring and parsing the transcript again; a new token replaces it.
 
 func TestSharedTerminalConversation(t *testing.T) {
 	testSharedTerminalConversation(t)

@@ -1,17 +1,121 @@
 // One displayed page and private debugging pipe per active phone browser.
 // The desktop process, its targets and its profile are never attached here.
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { phoneError, startPhoneProxy, webAddress } from "./browser-phone-network.mjs";
+import { PhoneHistoryStore } from "./browser-history.mjs";
 
 const idleTimeout = 2 * 60 * 1000;
+const maxPhoneBrowsers = 8;
+const minDisplayNumber = 120;
+const maxDisplayNumber = 199;
 const validID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const keys = new Map([
   ["Enter", 13], ["Tab", 9], ["Escape", 27], ["Backspace", 8], ["Delete", 46],
   ["ArrowLeft", 37], ["ArrowUp", 38], ["ArrowRight", 39], ["ArrowDown", 40],
 ]);
+
+function xauthEntry(family, address, displayNumber, cookie) {
+  const addr = Buffer.from(address, "utf8");
+  const num = Buffer.from(String(displayNumber), "utf8");
+  const name = Buffer.from("MIT-MAGIC-COOKIE-1", "ascii");
+  const out = Buffer.alloc(10 + addr.length + num.length + name.length + cookie.length);
+  let off = 0;
+  out.writeUInt16BE(family, off); off += 2;
+  out.writeUInt16BE(addr.length, off); off += 2;
+  addr.copy(out, off); off += addr.length;
+  out.writeUInt16BE(num.length, off); off += 2;
+  num.copy(out, off); off += num.length;
+  out.writeUInt16BE(name.length, off); off += 2;
+  name.copy(out, off); off += name.length;
+  out.writeUInt16BE(cookie.length, off); off += 2;
+  cookie.copy(out, off);
+  return out;
+}
+
+async function writeXauthority(file, displayNumber) {
+  const cookie = randomBytes(16);
+  const data = Buffer.concat([
+    xauthEntry(0x0100, hostname(), displayNumber, cookie),
+    xauthEntry(0xffff, "", displayNumber, cookie),
+  ]);
+  await writeFile(file, data, { mode: 0o600 });
+}
+
+function probeUnixSocket(socketPath) {
+  return new Promise(resolve => {
+    const socket = createConnection(socketPath);
+    const done = ok => { socket.destroy(); resolve(ok); };
+    socket.setTimeout(200, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
+async function startPhoneDisplay({ xserver, usedDisplays, renderNode }) {
+  let num = -1;
+  for (let candidate = minDisplayNumber; candidate <= maxDisplayNumber; candidate++) {
+    if (usedDisplays.has(candidate)) continue;
+    if (existsSync(`/tmp/.X11-unix/X${candidate}`) || existsSync(`/tmp/.X${candidate}-lock`)) continue;
+    num = candidate;
+    usedDisplays.add(candidate);
+    break;
+  }
+  if (num < 0) return null;
+  let runtimeDir;
+  let proc;
+  let closed = false;
+  const cleanup = async () => {
+    if (closed) return;
+    closed = true;
+    if (proc && proc.exitCode === null && !proc.killed) {
+      try { proc.kill("SIGTERM"); } catch {}
+      await new Promise(resolve => {
+        const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} resolve(); }, 1000);
+        proc.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    if (runtimeDir) await rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
+    usedDisplays.delete(num);
+  };
+  try {
+    runtimeDir = await mkdtemp(join(tmpdir(), "pdisp-"));
+    const xauthority = join(runtimeDir, "xauth");
+    const vncSocket = join(runtimeDir, "v");
+    await writeXauthority(xauthority, num);
+    const args = [
+      `:${num}`,
+      ...(renderNode ? ["-rendernode", renderNode] : []),
+      "-geometry", "1920x1080",
+      "-depth", "24",
+      "-rfbport", "-1",
+      "-rfbunixpath", vncSocket,
+      "-rfbunixmode", "0600",
+      "-nolisten", "tcp",
+      "-auth", xauthority,
+      "-SecurityTypes", "None",
+    ];
+    proc = spawn(xserver, args, { stdio: "ignore" });
+    let exited = false;
+    proc.once("error", () => { exited = true; });
+    proc.once("exit", () => { exited = true; });
+    const xSocket = `/tmp/.X11-unix/X${num}`;
+    const deadline = Date.now() + 3000;
+    while (!exited && Date.now() < deadline) {
+      if (existsSync(xSocket) && await probeUnixSocket(xSocket)) {
+        return { display: `:${num}`, xauthority, close: cleanup };
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  } catch {}
+  await cleanup();
+  return null;
+}
 
 function dimensions({ width, height }) {
   if (!Number.isInteger(width) || width < 240 || width > 1440 ||
@@ -20,10 +124,13 @@ function dimensions({ width, height }) {
 }
 
 class BrowserPipe {
-  constructor(binary, args) {
+  constructor(binary, args, env) {
     this.calls = new Map();
     this.sequence = 0;
-    this.process = spawn(binary, args, { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+    this.process = spawn(binary, args, {
+      stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+      ...(env ? { env } : {}),
+    });
     this.closed = new Promise(resolve => this.process.once("close", resolve));
     let buffered = [];
     const disconnected = () => {
@@ -75,8 +182,8 @@ class BrowserPipe {
   }
 }
 
-// Executed in an isolated world in the current top-level document. A password
-// only enters the page through Input.insertText; no field value is inspected.
+// Executed in an anonymous isolated world in the current top-level document.
+// A password only enters the page through Input.insertText; no field value is inspected.
 const inspectFocus = `(() => {
   let node = document.activeElement;
   while (node?.shadowRoot?.activeElement) node = node.shadowRoot.activeElement;
@@ -85,8 +192,8 @@ const inspectFocus = `(() => {
     (node.isContentEditable || node instanceof HTMLTextAreaElement ||
       (input && ["text","email","search","url","tel","password","number"].includes(node.type)));
   if (!editable) return { focus: "", password: false };
-  const ids = globalThis.cageInputs ??= new WeakMap();
-  if (!ids.has(node)) ids.set(node, String(globalThis.cageSequence = (globalThis.cageSequence || 0) + 1));
+  const ids = globalThis.__focusIds ??= new WeakMap();
+  if (!ids.has(node)) ids.set(node, String(globalThis.__focusSeq = (globalThis.__focusSeq || 0) + 1));
   return { focus: ids.get(node), password: input && node.type === "password" };
 })()`;
 
@@ -107,42 +214,91 @@ async function saveLanguage(profile, language) {
 
 export class PhoneBrowser {
   constructor({ binary = "/usr/bin/chromium", directory = "/home/cage-browser/phone-profiles",
-                language = process.env.CAGE_LANGUAGE || "en-US", connect, pipeFactory } = {}) {
+                language = process.env.CAGE_LANGUAGE || "en-US", connect, pipeFactory,
+                xserver = process.platform === "linux" ? "/usr/bin/Xtigervnc" : "",
+                displayFactory, maxSessions = maxPhoneBrowsers } = {}) {
     this.binary = binary;
     this.directory = directory;
     this.language = language;
     this.connect = connect;
-    this.pipeFactory = pipeFactory ?? ((binary, args) => new BrowserPipe(binary, args));
-    this.queue = Promise.resolve();
-    this.pending = 0;
+    this.customPipeFactory = Boolean(pipeFactory);
+    this.pipeFactory = pipeFactory ?? ((binary, args, env) => new BrowserPipe(binary, args, env));
+    this.xserver = xserver;
+    this.displayFactory = displayFactory;
+    this.maxSessions = maxSessions;
+    this.historyStore = new PhoneHistoryStore({ directory: this.directory, validateURL: webAddress });
+    this.sessions = new Map(); // profile -> session
+    this.sessionById = new Map(); // id -> profile
+    this.opening = new Set(); // profiles currently launching
+    this.lanes = new Map(); // profile -> { queue, pending }
+    this.usedDisplays = new Set();
   }
-  run(operation, input, signal) {
-    // Serialize screenshot/context checks with all layout and input changes.
-    if (this.pending >= 12) return Promise.reject(new Error("手机浏览器正在处理上一项操作"));
-    this.pending++;
-    const task = this.queue.then(() => this.perform(operation, input, signal));
-    this.queue = task.catch(() => {}).finally(() => { this.pending--; });
+  get session() {
+    let last = null;
+    for (const s of this.sessions.values()) last = s;
+    return last;
+  }
+  async history(input) {
+    if (!input || typeof input.profile !== "string" || !/^[a-f0-9]{64}$/.test(input.profile)) {
+      throw new Error("手机浏览器资料无效");
+    }
+    return this.historyStore.request(input.profile, input);
+  }
+  enqueue(profile, fn) {
+    let lane = this.lanes.get(profile);
+    if (!lane) {
+      lane = { queue: Promise.resolve(), pending: 0 };
+      this.lanes.set(profile, lane);
+    }
+    if (lane.pending >= 12) return Promise.reject(new Error("手机浏览器正在处理上一项操作"));
+    lane.pending++;
+    const task = lane.queue.then(fn);
+    lane.queue = task.catch(() => {}).finally(() => {
+      lane.pending--;
+      if (lane.pending === 0 && !this.sessions.has(profile)) this.lanes.delete(profile);
+    });
     return task;
   }
-  async perform(operation, input, signal) {
-    if (!input || !validID.test(input.id)) throw new Error("手机浏览器会话无效");
+  run(operation, input, signal) {
+    if (!input || !validID.test(input.id)) return Promise.reject(new Error("手机浏览器会话无效"));
+    if (operation === "open") {
+      if (typeof input.profile !== "string" || !/^[a-f0-9]{64}$/.test(input.profile)) {
+        return Promise.reject(new Error("手机浏览器资料无效"));
+      }
+      const existingOwner = this.sessionById.get(input.id);
+      if (existingOwner && existingOwner !== input.profile) {
+        return Promise.reject(phoneError(409, "手机浏览器会话冲突"));
+      }
+      return this.enqueue(input.profile, () => this.perform(operation, input, input.profile, signal));
+    }
+    const profile = this.sessionById.get(input.id);
+    if (!profile) return Promise.reject(phoneError(410, "手机浏览器会话已结束，请重新打开"));
+    return this.enqueue(profile, () => this.perform(operation, input, profile, signal));
+  }
+  async perform(operation, input, profile, signal) {
     if (operation === "open") {
       const size = dimensions(input);
-      if (typeof input.profile !== "string" || !/^[a-f0-9]{64}$/.test(input.profile)) throw new Error("手机浏览器资料无效");
       const url = input.url ? webAddress(input.url) : "";
-      if (!this.session) {
-        try { await this.open(input.id, input.profile, size, url, signal); }
+      const existingOwner = this.sessionById.get(input.id);
+      if (existingOwner && existingOwner !== profile) throw phoneError(409, "手机浏览器会话冲突");
+      if (!this.sessions.has(profile)) {
+        if (this.sessions.size + this.opening.size >= this.maxSessions) {
+          throw phoneError(409, "同时打开的远程浏览器数量已达上限");
+        }
+        this.opening.add(profile);
+        try { await this.open(input.id, profile, size, url, signal); }
         catch (error) {
           if (error.status === 403 || error.status === 409) throw error;
           throw phoneError(503, "客机浏览器暂时无法启动，请稍后重新打开");
+        } finally {
+          this.opening.delete(profile);
         }
       }
-      else if (input.profile !== this.session.profile) throw phoneError(409, "另一部手机正在使用浏览器");
     }
-    const s = this.session;
+    const s = this.sessions.get(profile);
     if (!s || s.id !== input.id) throw phoneError(410, "手机浏览器会话已结束，请重新打开");
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => { void this.run("close", { id: s.id }).catch(() => {}); }, idleTimeout).unref();
+    clearTimeout(s.timer);
+    s.timer = setTimeout(() => { void this.run("close", { id: s.id }).catch(() => {}); }, idleTimeout).unref();
     if (operation === "open") return { id: s.id };
     if (operation === "frame") return this.frame(s, input.after);
     if (operation === "action") {
@@ -160,9 +316,8 @@ export class PhoneBrowser {
     const data = join(this.directory, profile);
     await saveLanguage(data, this.language);
     const proxy = await startPhoneProxy(this.connect);
-    let pipe;
-    try { pipe = await this.pipeFactory(this.binary, [
-      "--headless=new", "--disable-extensions", "--disable-quic", "--disable-background-networking",
+    const baseArgs = [
+      "--disable-extensions", "--disable-quic", "--disable-background-networking",
       "--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble",
       "--disable-sync", "--disable-dev-shm-usage", "--remote-debugging-pipe",
       "--disable-blink-features=AutomationControlled",
@@ -170,15 +325,33 @@ export class PhoneBrowser {
       "--proxy-server=socks5://127.0.0.1:" + proxy.port, "--proxy-bypass-list=<-loopback>",
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
       "--lang=" + this.language, "--accept-lang=" + this.language, "--user-data-dir=" + data, "about:blank",
-    ]); } catch (error) { proxy.close(); throw error; }
-    const s = { id, profile, ...size, pipe, proxy };
-    this.session = s;
+    ];
+    let display = null;
+    if (this.displayFactory) {
+      display = await this.displayFactory({ renderNode: baseArgs.includes("--use-angle=gl") ? "/dev/dri/renderD128" : "" });
+    } else if (process.platform === "linux" && !this.customPipeFactory && this.xserver && existsSync(this.xserver)) {
+      const renderNode = baseArgs.includes("--use-angle=gl") && existsSync("/dev/dri/renderD128") ? "/dev/dri/renderD128" : "";
+      display = await startPhoneDisplay({ xserver: this.xserver, usedDisplays: this.usedDisplays, renderNode });
+    }
+    const args = display ? baseArgs : ["--headless=new", ...baseArgs];
+    const env = display ? { ...process.env, DISPLAY: display.display, XAUTHORITY: display.xauthority } : undefined;
+    let pipe;
+    try { pipe = await this.pipeFactory(this.binary, args, env); }
+    catch (error) { proxy.close(); await display?.close(); throw error; }
+    const s = { id, profile, ...size, pipe, proxy, display, focusWorld: null, timer: null };
+    this.sessions.set(profile, s);
+    this.sessionById.set(id, profile);
     let stopping;
     const stop = () => { stopping ??= this.dispose(s); };
     signal?.addEventListener("abort", stop, { once: true });
     pipe.closed.then(() => {
       proxy.close();
-      if (this.session === s) { this.session = null; clearTimeout(this.timer); }
+      void display?.close();
+      if (this.sessions.get(profile) === s) {
+        this.sessions.delete(profile);
+        clearTimeout(s.timer);
+      }
+      if (this.sessionById.get(id) === profile) this.sessionById.delete(id);
     });
     try {
       signal?.throwIfAborted();
@@ -197,35 +370,41 @@ export class PhoneBrowser {
       await pipe.send("Target.setDiscoverTargets", { discover: true });
       await pipe.send("Browser.setDownloadBehavior", { behavior: "deny" });
       await s.send("Page.enable");
-      // Some sites select their layout on the first HTTP request. Device
-      // metrics alone still send Chromium's desktop UA and mobile hint.
-      const { userAgent } = await pipe.send("Browser.getVersion");
-      const platform = process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : "Linux";
-      await s.send("Emulation.setUserAgentOverride", {
-        userAgent: userAgent.replace(" Safari/", " Mobile Safari/"),
-        // Chromium supplies its own brands and full versions when omitted.
-        userAgentMetadata: { platform, platformVersion: "", architecture: "", model: "", mobile: true, formFactors: ["Mobile"] },
-      });
+      if (!display) {
+        // Headless fallback only: remove HeadlessChrome from UA while keeping desktop Client Hints coherent.
+        const { userAgent } = await pipe.send("Browser.getVersion");
+        if (typeof userAgent === "string" && userAgent.includes("HeadlessChrome/")) {
+          const platform = process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : "Linux";
+          const architecture = process.arch === "arm64" ? "arm" : "x86";
+          await s.send("Emulation.setUserAgentOverride", {
+            userAgent: userAgent.replace(/HeadlessChrome\//g, "Chrome/"),
+            userAgentMetadata: { platform, platformVersion: "", architecture, model: "", mobile: false, formFactors: ["Desktop"] },
+          });
+        }
+      }
       await s.send("Page.setInterceptFileChooserDialog", { enabled: true });
       await this.resize(s, size);
-      await s.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
       if (url) await s.send("Page.navigate", { url });
     } catch (error) { await (stopping ?? this.dispose(s)); throw error; }
     finally { signal?.removeEventListener("abort", stop); }
   }
-  async dispose(s = this.session) {
-    if (!s) return;
-    clearTimeout(this.timer);
+  async dispose(s) {
+    if (!s) {
+      await Promise.all([...this.sessions.values()].map(active => this.dispose(active)));
+      return;
+    }
+    clearTimeout(s.timer);
+    if (this.sessions.get(s.profile) === s) this.sessions.delete(s.profile);
+    if (this.sessionById.get(s.id) === s.profile) this.sessionById.delete(s.id);
     s.proxy.close();
     await s.pipe.close();
-    if (this.session === s) this.session = null;
+    await s.display?.close();
   }
   async resize(s, size) {
-    // Keep the page in phone CSS pixels, with enough image pixels for legible
-    // text. Cap the raster size so a tablet frame still fits the paired link.
+    // Keep the page in phone CSS pixels with crisp raster density while avoiding
+    // DevTools mobile-device emulation signals that conflict with desktop Chromium.
     const density = Math.max(1, Math.min(2, Math.sqrt(2_000_000 / (size.width * size.height))));
-    await s.send("Emulation.setDeviceMetricsOverride", { ...size, screenWidth: size.width, screenHeight: size.height,
-      deviceScaleFactor: density, mobile: true });
+    await s.send("Emulation.setDeviceMetricsOverride", { ...size, deviceScaleFactor: density, mobile: false });
     Object.assign(s, size);
   }
   async document(s) {
@@ -239,8 +418,23 @@ export class PhoneBrowser {
     return { url, token, failed, scale: viewport.scale, frameId: frame.id, loaderId: frame.loaderId };
   }
   async focus(s, { frameId, loaderId }) {
-    const { executionContextId } = await s.send("Page.createIsolatedWorld", { frameId, worldName: "CagePhone" });
-    const result = await s.send("Runtime.evaluate", { expression: inspectFocus, contextId: executionContextId, returnByValue: true });
+    const evaluate = async () => {
+      if (!s.focusWorld || s.focusWorld.frameId !== frameId || s.focusWorld.loaderId !== loaderId) {
+        const { executionContextId } = await s.send("Page.createIsolatedWorld", { frameId, worldName: "" });
+        s.focusWorld = { frameId, loaderId, executionContextId };
+      }
+      return s.send("Runtime.evaluate", {
+        expression: inspectFocus,
+        contextId: s.focusWorld.executionContextId,
+        returnByValue: true,
+      });
+    };
+    let result;
+    try { result = await evaluate(); }
+    catch {
+      s.focusWorld = null;
+      result = await evaluate();
+    }
     const field = result.result.value;
     if (!field?.focus) return { focus: "", password: false };
     // Opening the phone keyboard changes the frame geometry, but the same
@@ -258,7 +452,13 @@ export class PhoneBrowser {
     const after = await this.document(s);
     if (before.token !== after.token) throw phoneError(409, "页面正在切换，请重新读取画面");
     if (!picture.data || picture.data.length > 2500000) throw new Error("远程画面过大，请减小视口");
-    const metadata = { id: s.id, url: after.url, title: info.targetInfo.title.slice(0, 512), width: s.width,
+    const title = info.targetInfo.title.slice(0, 512);
+    if (!after.failed && after.url && (s.lastRecordedURL !== after.url || (title && s.lastRecordedTitle !== title))) {
+      s.lastRecordedURL = after.url;
+      s.lastRecordedTitle = title;
+      void this.historyStore.record(s.profile, after.url, title).catch(() => {});
+    }
+    const metadata = { id: s.id, url: after.url, title, width: s.width,
       height: s.height, document: after.token, ...focus };
     const tag = createHash("sha256").update(JSON.stringify(metadata)).update(picture.data, "ascii").digest("hex").slice(0, 32);
     if (previousTag === tag) return { id: s.id, frame_tag: tag, unchanged: true };
@@ -296,12 +496,11 @@ export class PhoneBrowser {
     }
     if (!Number.isFinite(input.x) || !Number.isFinite(input.y) ||
         input.x < 0 || input.y < 0 || input.x >= s.width || input.y >= s.height) throw new Error("触点不在当前画面内");
-    // CDP takes CSS coordinates; pages without a viewport meta tag can
-    // render a 980px layout scaled down into a 390px phone image.
     const x = input.x / doc.scale, y = input.y / doc.scale;
     if (type === "tap") {
-      await s.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
-      await s.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await s.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      await s.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+      await s.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
     } else if (type === "scroll") {
       if (![input.dx, input.dy].every(n => Number.isFinite(n) && Math.abs(n) <= 3200)) throw new Error("滚动距离无效");
       await s.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: input.dx / doc.scale, deltaY: input.dy / doc.scale });

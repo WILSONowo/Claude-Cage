@@ -214,53 +214,126 @@ func TestLocationsUsePlatformDataRoots(t *testing.T) {
 			t.Fatal("missing Clash Party location on", test.platform)
 		}
 	}
+	for _, test := range []struct{ platform, data string }{{"darwin", "Library/Application Support"}, {"windows", "AppData/Roaming"}, {"linux", ".local/share"}} {
+		found := false
+		for _, loc := range Locations(test.platform, "/home/person", "", "") {
+			if loc.Client == "FlClash for oixCloud" && loc.Directory == filepath.Join("/home/person", test.data, "com.oixcloud.clash") {
+				found = loc.Layout == OixCloud
+			}
+		}
+		if !found {
+			t.Fatal("missing FlClash for oixCloud location on", test.platform)
+		}
+	}
 	locations := Locations("linux", "/home/person", "/custom/data", "/custom/config")
 	for _, loc := range locations {
-		if loc.Client == "Clash Verge Rev" && loc.Directory != filepath.FromSlash("/custom/data/io.github.clash-verge-rev.clash-verge-rev") {
+		if loc.Client == "Clash Verge Rev" && loc.Directory != filepath.Join("/custom/data", "io.github.clash-verge-rev.clash-verge-rev") {
 			t.Fatal(loc)
 		}
-		if loc.Client == "Clash Party" && loc.Directory != filepath.FromSlash("/custom/config/mihomo-party") {
+		if loc.Client == "FlClash for oixCloud" && loc.Directory != filepath.Join("/custom/data", "com.oixcloud.clash") {
 			t.Fatal(loc)
 		}
-		if loc.Client == "Clash Verge" && loc.Directory != filepath.FromSlash("/custom/config/clash-verge") {
+		if loc.Client == "Clash Party" && loc.Directory != filepath.Join("/custom/config", "mihomo-party") {
+			t.Fatal(loc)
+		}
+		if loc.Client == "Clash Verge" && loc.Directory != filepath.Join("/custom/config", "clash-verge") {
 			t.Fatal(loc)
 		}
 	}
 }
 
-func mustJSON(t *testing.T, v any) string {
-	t.Helper()
-	data, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
+func TestScanWindowsFlClashFollowClashDirectory(t *testing.T) {
+	data := t.TempDir()
+	writeConfig(t, filepath.Join(data, "com.follow", "clash"), "config.yaml", testNode)
+	writeConfig(t, filepath.Join(data, "com.follow", "clash", "profiles"), "123.yaml", testNode)
+	var runtime, profile *Config
+	entries := Scan(Locations("windows", t.TempDir(), data, ""), []byte("key"))
+	for i, e := range entries {
+		if e.Client != "FlClash" {
+			continue
+		}
+		switch e.Name {
+		case "当前生效配置":
+			runtime = &entries[i]
+		case "123.yaml":
+			profile = &entries[i]
+		}
 	}
-	return string(data)
-}
-
-func TestNodeDataPreservesOnlySourceNodeDNS(t *testing.T) {
-	input := []byte(`proxies: [{name: node, type: http, server: node.example.test, port: 8080}]
-dns:
-  proxy-server-nameserver: [https://resolver.example.test:44443/dns-query]
-  nameserver: [https://private-business.example.test/dns-query]
-  proxy-server-nameserver-policy: {'+.*': https://private-policy.example.test/dns-query}
-  listen: 0.0.0.0:53
-`)
-	data, warning, err := nodeData(t.TempDir(), "", input)
-	if err != nil || warning != "" {
-		t.Fatal(err, warning)
-	}
-	s, _ := managedproxy.Load(t.TempDir())
-	if err := s.Import("source", "", data, "source", 0, ""); err != nil {
-		t.Fatal(err)
-	}
-	if len(s.Sources[0].NodeDNS) != 1 || s.Sources[0].NodeDNS[0] != "https://resolver.example.test:44443/dns-query" {
-		t.Fatal("local import lost subscription node DNS")
-	}
-	if strings.Contains(string(data), "private-") || strings.Contains(string(data), "listen") {
-		t.Fatal("local import copied unrelated subscription DNS")
+	for _, e := range []*Config{runtime, profile} {
+		if e == nil {
+			t.Fatalf("missing FlClash config from com.follow/clash: %+v", entries)
+		}
+		if e.Nodes != 1 || e.Error != "" {
+			t.Fatalf("FlClash config not importable: %+v", *e)
+		}
 	}
 }
 
+func TestScanFlClashSkipsFlutterInternalJSONAndMarksCurrentProfile(t *testing.T) {
+	const prefs = `{"flutter.config":"{\"currentProfileId\":%s,\"appSetting\":{\"locale\":\"zh_CN\"}}","flutter.token":"private-preference-token"}`
+	scan := func(t *testing.T, current string) map[string]Config {
+		t.Helper()
+		data := t.TempDir()
+		root := filepath.Join(data, "com.follow", "clash")
+		writeConfig(t, root, "config.yaml", testNode)
+		writeConfig(t, root, "profiles/1732000000001.yaml", testNode)
+		writeConfig(t, root, "profiles/1732000000002.yaml", testNode)
+		writeConfig(t, root, "profiles/imported.json", `{"proxies":[{"name":"json profile","type":"socks5","server":"node.example.com","port":1080}]}`)
+		writeConfig(t, root, "settings.json", `{"theme":"dark"}`)
+		writeConfig(t, root, "libCachedImageData.json", `[{"key":"https://image.example/private-cache-token","relativePath":"a.png"}]`)
+		if current != "" {
+			writeConfig(t, root, "shared_preferences.json", strings.Replace(prefs, "%s", current, 1))
+		}
+		entries := Scan(Locations("windows", t.TempDir(), data, ""), []byte("session"))
+		got := map[string]Config{}
+		for _, e := range entries {
+			if e.Error != "" || e.Nodes != 1 || e.Client != "FlClash" {
+				t.Fatalf("unexpected FlClash entry: %s", mustJSON(t, entries))
+			}
+			got[e.Name] = e
+		}
+		if len(got) != 4 || len(entries) != 4 || got["imported.json"].Nodes != 1 {
+			t.Fatalf("expected runtime config and three importable profiles: %s", mustJSON(t, entries))
+		}
+		view := mustJSON(t, entries)
+		for _, secret := range []string{"private-preference-token", "private-cache-token", root} {
+			if strings.Contains(view, secret) {
+				t.Fatalf("display metadata leaked %q", secret)
+			}
+		}
+		return got
+	}
+	for _, test := range []struct{ name, current, want string }{
+		{"numeric id", "1732000000002", "1732000000002.yaml"},
+		{"string id", `\"1732000000001\"`, "1732000000001.yaml"},
+		{"unknown id", "42", ""},
+		{"malformed config", `{`, ""},
+		{"no preferences", "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := scan(t, test.current)
+			if !got["当前生效配置"].Current {
+				t.Fatalf("runtime config.yaml not current: %s", mustJSON(t, got))
+			}
+			for _, name := range []string{"1732000000001.yaml", "1732000000002.yaml"} {
+				if got[name].Current != (name == test.want) {
+					t.Fatalf("profile %s current = %v, want %q current: %s", name, got[name].Current, test.want, mustJSON(t, got))
+				}
+			}
+		})
+	}
+
+	// FlClash for oixCloud shares the Flutter internals; they must not surface
+	// as parse errors next to its app settings config.yaml.
+	oixRoot := t.TempDir()
+	writeConfig(t, oixRoot, "config.yaml", "mixed-port: 7890\nmode: rule\n")
+	writeConfig(t, oixRoot, "shared_preferences.json", strings.Replace(prefs, "%s", "1", 1))
+	writeConfig(t, oixRoot, "libCachedImageData.json", `[]`)
+	oix := Scan([]Location{{"FlClash for oixCloud", oixRoot, OixCloud, ""}}, []byte("session"))
+	if len(oix) != 1 || oix[0].Name != "config.yaml" {
+		t.Fatalf("oixCloud Flutter internal files scanned: %s", mustJSON(t, oix))
+	}
+}
 func TestScanFlClashForOixCloudEncryptedProfiles(t *testing.T) {
 	const ageBinary = "age-encryption.org/v1\n-> X25519 private-recipient-marker\nciphertext-body\n--- mac\nbinary-payload"
 	const ageArmored = "-----BEGIN AGE ENCRYPTED FILE-----\nYWdlLWVuY3J5cHRpb24ub3JnL3Yx\n-----END AGE ENCRYPTED FILE-----\n"
@@ -344,24 +417,155 @@ func TestScanFlClashForOixCloudEncryptedProfiles(t *testing.T) {
 	}
 }
 
-func TestFlClashWindowsLocationAndUnsupportedNodeDNS(t *testing.T) {
-	root := t.TempDir()
-	client := filepath.Join(root, "com.follow", "clash")
-	if err := os.MkdirAll(client, 0700); err != nil {
-		t.Fatal(err)
+func TestScanWindowsFlClashForOixCloudFollowFlenContainer(t *testing.T) {
+	want := filepath.Join("/home/person", "AppData", "Roaming", "com.follow", "FlClash for oixCloud")
+	found := false
+	for _, loc := range Locations("windows", "/home/person", "", "") {
+		if loc.Directory == want {
+			found = loc.Client == "FlClash for oixCloud" && loc.Layout == OixCloud
+		}
 	}
-	if err := os.WriteFile(filepath.Join(client, "config.yaml"), []byte("dns:\n  proxy-server-nameserver: [http://private.example]\nproxies:\n - {name: test, type: http, server: example.com, port: 1234}\n"), 0600); err != nil {
-		t.Fatal(err)
+	if !found {
+		t.Fatal("missing com.follow FlClash for oixCloud location on windows")
 	}
-	entries := Scan(Locations("windows", root, root, root), []byte("fixture"))
-	if len(entries) != 1 || entries[0].Client != "FlClash" || !strings.Contains(entries[0].Error, "节点 DNS") || strings.Contains(entries[0].Error, "private.example") {
-		t.Fatal("invalid resolver did not yield a redacted DNS-specific diagnostic")
+	for _, platform := range []string{"darwin", "linux"} {
+		for _, loc := range Locations(platform, "/home/person", "", "") {
+			if strings.HasSuffix(loc.Directory, "FlClash for oixCloud") {
+				t.Fatal("com.follow FlClash for oixCloud location outside windows:", loc)
+			}
+		}
+	}
+
+	const flen = "FLEN\x00\x01fictional-container-payload"
+	data := t.TempDir()
+	oixRoot := filepath.Join(data, "com.follow", "FlClash for oixCloud")
+	writeConfig(t, oixRoot, "config.yaml", flen)
+	writeConfig(t, oixRoot, "profiles/1001.yaml", flen)
+	writeConfig(t, filepath.Join(data, "com.follow", "FlClash"), "config.yaml", testNode)
+	configs := Scan(Locations("windows", t.TempDir(), data, ""), []byte("session"))
+	if len(configs) != 2 {
+		t.Fatalf("expected 1 importable FlClash config + 1 oixCloud notice, got %s", mustJSON(t, configs))
+	}
+	if configs[0].Client != "FlClash" || configs[0].Error != "" || configs[0].Nodes != 1 {
+		t.Fatalf("standard FlClash config broken or misordered: %s", mustJSON(t, configs[0]))
+	}
+	notice := configs[1]
+	if notice.Client != "FlClash for oixCloud" || notice.Name != "私有格式配置" || notice.Error != flenConfigError || notice.Nodes != 0 || len(notice.Data) != 0 || notice.Refreshable {
+		t.Fatalf("unexpected FLEN notice: %s", mustJSON(t, notice))
+	}
+	view := mustJSON(t, notice)
+	for _, secret := range []string{oixRoot, "fictional-container-payload", "1001.yaml", "config.yaml"} {
+		if strings.Contains(view, secret) {
+			t.Fatalf("display metadata leaked %q", secret)
+		}
+	}
+	locs := []Location{{"FlClash for oixCloud", oixRoot, OixCloud, ""}}
+	first := Scan(locs, []byte("session"))
+	if len(first) != 1 || first[0].ID != Scan(locs, []byte("session"))[0].ID || first[0].ID == Scan(locs, []byte("other-session"))[0].ID {
+		t.Fatal("FLEN notice handle not stable per session")
+	}
+
+	// age and FLEN files in one directory each keep their own reason.
+	writeConfig(t, oixRoot, "profiles/1002.yaml", "age-encryption.org/v1\n-> X25519 marker\n--- mac\npayload")
+	mixed := Scan(locs, []byte("session"))
+	if len(mixed) != 2 || mixed[0].Error != encryptedConfigError || mixed[1].Error != flenConfigError || mixed[0].SourceID == mixed[1].SourceID {
+		t.Fatalf("mixed age and FLEN files unexpected: %s", mustJSON(t, mixed))
+	}
+
+	// The marker is only meaningful inside oixCloud directories.
+	plainRoot := t.TempDir()
+	writeConfig(t, plainRoot, "config.yaml", flen)
+	plain := Scan([]Location{{"FlClash", plainRoot, Plain, ""}}, []byte("session"))
+	if len(plain) != 1 || plain[0].Error == flenConfigError || plain[0].Error == "" {
+		t.Fatalf("FLEN marker outside oixCloud changed the reason: %s", mustJSON(t, plain))
+	}
+}
+func TestScanWindowsSakuraCatPrivateConfig(t *testing.T) {
+	found := false
+	for _, loc := range Locations("windows", "/home/person", "", "") {
+		if loc.Client == "SakuraCat" {
+			found = loc.Layout == SakuraCat && loc.Directory == filepath.Join("/home/person", "AppData", "Roaming", "SakuraCat", "SakuraCat")
+		}
+	}
+	if !found {
+		t.Fatal("missing SakuraCat location on windows")
+	}
+	for _, platform := range []string{"darwin", "linux"} {
+		for _, loc := range Locations(platform, "/home/person", "", "") {
+			if loc.Layout == SakuraCat {
+				t.Fatal("SakuraCat location outside windows:", loc)
+			}
+		}
+	}
+
+	data := t.TempDir()
+	root := filepath.Join(data, "SakuraCat", "SakuraCat")
+	writeConfig(t, root, "config.json", "\x00\x17private-encoded-node-password\xff")
+	writeConfig(t, root, "offline_cache.json", "U2FrdXJhQ2F0LWNhY2hlLXRva2Vu")
+	writeConfig(t, root, "shared_preferences.json", `{"flutter.token":"private-preference-token"}`)
+	// Another client's readable config must stay separate and importable.
+	writeConfig(t, filepath.Join(data, "ShadowsocksR"), "config.yaml", testNode)
+	configs := Scan(Locations("windows", t.TempDir(), data, ""), []byte("session"))
+	var notice *Config
+	others := 0
+	for i, c := range configs {
+		if c.Client == "SakuraCat" {
+			if notice != nil {
+				t.Fatalf("SakuraCat reported more than once: %s", mustJSON(t, configs))
+			}
+			notice = &configs[i]
+		} else if c.Error == "" && c.Nodes == 1 {
+			others++
+		}
+	}
+	if notice == nil || others != 1 || configs[len(configs)-1].Client != "SakuraCat" {
+		t.Fatalf("unexpected scan result: %s", mustJSON(t, configs))
+	}
+	if notice.Name != "私有格式配置" || notice.Nodes != 0 || len(notice.Data) != 0 || notice.Refreshable {
+		t.Fatalf("unexpected SakuraCat notice: %s", mustJSON(t, *notice))
+	}
+	for _, want := range []string{"SakuraCat", "私有格式", "本机代理端口", "Clash/Mihomo", "添加来源"} {
+		if !strings.Contains(notice.Error, want) {
+			t.Fatalf("SakuraCat notice missing %q: %q", want, notice.Error)
+		}
+	}
+	view := mustJSON(t, configs)
+	for _, secret := range []string{root, "config.json", "offline_cache.json", "private-encoded-node-password", "U2FrdXJhQ2F0", "private-preference-token"} {
+		if strings.Contains(view, secret) {
+			t.Fatalf("display metadata leaked %q", secret)
+		}
+	}
+	locs := []Location{{"SakuraCat", root, SakuraCat, ""}}
+	id := Scan(locs, []byte("session"))[0].ID
+	if id != notice.ID || Scan(locs, []byte("other-session"))[0].ID == id {
+		t.Fatal("SakuraCat notice handle not stable per session")
+	}
+
+	plain := t.TempDir()
+	writeConfig(t, plain, "config.json", `{"proxies":[{"name":"a","type":"http","server":"192.0.2.1","port":1080}]}`)
+	if got := Scan([]Location{{"SakuraCat", plain, SakuraCat, ""}}, []byte("session")); len(got) != 1 || got[0].Error != "" || got[0].Nodes != 1 {
+		t.Fatalf("plain SakuraCat config.json not importable: %s", mustJSON(t, got))
+	}
+	empty := t.TempDir()
+	writeConfig(t, empty, "shared_preferences.json", `{}`)
+	if got := Scan([]Location{{"SakuraCat", empty, SakuraCat, ""}}, []byte("session")); len(got) != 0 {
+		t.Fatalf("SakuraCat notice without config files: %s", mustJSON(t, got))
 	}
 }
 
-func TestScanReportsUnsupportedNodeDNSInsteadOfMissingNodes(t *testing.T) {
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestScanIgnoresUnsupportedNodeDNSAndRetainsSafeDoH(t *testing.T) {
 	root := t.TempDir()
 	writeConfig(t, root, "http-dns.yaml", testNode+"dns:\n  proxy-server-nameserver: [http://resolver.example.test/dns-query]\n")
+	writeConfig(t, root, "fragment-dns.yaml", testNode+"dns:\n  proxy-server-nameserver: ['https://223.5.5.5/dns-query#skip-cert-verify=true', 'https://doh.pub/dns-query#skip-cert-verify=true', 'tls://223.5.5.5#skip-cert-verify=true']\n")
 	writeConfig(t, root, "system.yaml", testNode+"dns:\n  proxy-server-nameserver: [system]\n")
 	writeConfig(t, root, "doh.yaml", testNode+"dns:\n  proxy-server-nameserver: [https://resolver.example.test/dns-query]\n")
 	entries := Scan([]Location{{"Mihomo", root, Plain, ""}}, []byte("key"))
@@ -369,14 +573,330 @@ func TestScanReportsUnsupportedNodeDNSInsteadOfMissingNodes(t *testing.T) {
 	for _, e := range entries {
 		got[e.Name] = e
 	}
-	rejected := got["http-dns.yaml"]
-	if rejected.Nodes != 0 || strings.Contains(rejected.Error, "没有可导入的节点") || !strings.Contains(rejected.Error, "节点 DNS") || !strings.Contains(rejected.Error, "HTTPS DoH") {
-		t.Fatalf("unsupported node DNS misreported: %s", mustJSON(t, rejected))
+	for _, name := range []string{"http-dns.yaml", "fragment-dns.yaml", "system.yaml"} {
+		accepted := got[name]
+		if accepted.Nodes != 1 || accepted.Error != "" {
+			t.Fatalf("config %s with unsupported node DNS blocked import: %s", name, mustJSON(t, accepted))
+		}
+		if strings.Contains(string(accepted.Data), "proxy-server-nameserver") {
+			t.Fatalf("config %s retained unsafe node DNS: %s", name, string(accepted.Data))
+		}
 	}
-	if accepted := got["system.yaml"]; accepted.Nodes != 1 || accepted.Error != "" {
-		t.Fatalf("standard system node DNS rejected: %s", mustJSON(t, accepted))
+	if accepted := got["doh.yaml"]; accepted.Nodes != 1 || accepted.Error != "" || !strings.Contains(string(accepted.Data), "https://resolver.example.test/dns-query") {
+		t.Fatalf("remote DoH node DNS rejected or dropped: %s", mustJSON(t, accepted))
 	}
-	if accepted := got["doh.yaml"]; accepted.Nodes != 1 || accepted.Error != "" {
-		t.Fatalf("remote DoH node DNS rejected: %s", mustJSON(t, accepted))
+}
+
+func TestNodeDataPreservesOnlySourceNodeDNS(t *testing.T) {
+	input := []byte(`proxies: [{name: node, type: http, server: node.example.test, port: 8080}]
+dns:
+  proxy-server-nameserver: [https://resolver.example.test:44443/dns-query]
+  nameserver: [https://private-business.example.test/dns-query]
+  proxy-server-nameserver-policy: {'+.*': https://private-policy.example.test/dns-query}
+  listen: 0.0.0.0:53
+`)
+	data, warning, err := nodeData(t.TempDir(), "", input)
+	if err != nil || warning != "" {
+		t.Fatal(err, warning)
 	}
+	s, _ := managedproxy.Load(t.TempDir())
+	if err := s.Import("source", "", data, "source", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Sources[0].NodeDNS) != 1 || s.Sources[0].NodeDNS[0] != "https://resolver.example.test:44443/dns-query" {
+		t.Fatal("local import lost subscription node DNS")
+	}
+	if strings.Contains(string(data), "private-") || strings.Contains(string(data), "listen") {
+		t.Fatal("local import copied unrelated subscription DNS")
+	}
+}
+
+func TestScanVergeImportsConfigsWithLocalOrMixedNodeDNS(t *testing.T) {
+	root := t.TempDir()
+	writeConfig(t, root, "clash-verge.yaml", testNode+`dns:
+  proxy-server-nameserver:
+    - udp://127.0.0.1:7874
+`)
+	writeConfig(t, root, "profiles.yaml", `current: mixed
+items:
+  - {uid: mixed, name: MixedDNS, type: remote, file: mixed.yaml, url: 'https://sub.example/token'}
+  - {uid: scalar, name: ScalarDNS, type: local, file: scalar.yaml}
+`)
+	writeConfig(t, root, "profiles/mixed.yaml", testNode+`dns:
+  proxy-server-nameserver: [119.29.29.29, 'https://dns.alidns.com/dns-query', 'tls://223.5.5.5', 223.5.5.5]
+`)
+	writeConfig(t, root, "profiles/scalar.yaml", testNode+"dns: false\n")
+
+	configs := Scan([]Location{{"Clash Verge Rev", root, Verge, ""}}, []byte("session"))
+	if len(configs) != 3 {
+		t.Fatalf("expected 3 configs, got %s", mustJSON(t, configs))
+	}
+	byName := map[string]Config{}
+	for _, c := range configs {
+		if c.Error != "" || c.Nodes != 1 {
+			t.Fatalf("config %q failed to import: %s", c.Name, mustJSON(t, c))
+		}
+		byName[c.Name] = c
+	}
+	if strings.Contains(string(byName["当前生效配置"].Data), "127.0.0.1") {
+		t.Fatal("runtime config retained local UDP DNS")
+	}
+	if !strings.Contains(string(byName["MixedDNS"].Data), "https://dns.alidns.com/dns-query") || strings.Contains(string(byName["MixedDNS"].Data), "119.29.29.29") || strings.Contains(string(byName["MixedDNS"].Data), "tls://") {
+		t.Fatalf("mixed DNS not filtered to remote HTTPS DoH: %s", string(byName["MixedDNS"].Data))
+	}
+}
+
+func TestScanClashNyanpasuLegacyHomeOnWindows(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".config", "clash-nyanpasu")
+	// Releases before 1.6 keep core settings in config.yaml and write the
+	// merged runtime to clash-verge.yaml; current may list several profiles.
+	writeConfig(t, root, "config.yaml", "mixed-port: 7890\nexternal-controller: 127.0.0.1:9090\nsecret: private-controller-secret\n")
+	writeConfig(t, root, "clash-verge.yaml", testNode+"mixed-port: 7890\nsecret: private-controller-secret\n")
+	writeConfig(t, root, "profiles.yaml", `current:
+- rRemote01
+chain: []
+items:
+- uid: rRemote01
+  type: remote
+  name: My subscription
+  file: rRemote01.yaml
+  url: https://subscription.example/private-subscription-token
+  extra: {upload: 1, download: 2}
+  chain: [sScript01]
+- uid: sScript01
+  type: !script javascript
+  name: Script
+  file: sScript01.js
+- uid: lLocal01
+  type: local
+  name: Offline
+  file: lLocal01.yaml
+- uid: lEscape01
+  type: local
+  file: ../outside.yaml
+`)
+	writeConfig(t, root, "profiles/rRemote01.yaml", testNode)
+	writeConfig(t, root, "profiles/sScript01.js", `throw Error('must never execute')`)
+	writeConfig(t, root, "profiles/lLocal01.yaml", `proxies:
+  - {name: Offline, type: socks5, server: offline.example, port: 1080}
+`)
+	byName := map[string]Config{}
+	for _, c := range Scan(Locations("windows", home, filepath.Join(home, "AppData", "Roaming"), ""), []byte("key")) {
+		if c.Client == "Clash Nyanpasu" {
+			if _, dup := byName[c.Name]; dup {
+				t.Fatalf("duplicate entry %q", c.Name)
+			}
+			byName[c.Name] = c
+		}
+	}
+	if len(byName) != 3 {
+		t.Fatalf("unexpected Clash Nyanpasu configs: %s", mustJSON(t, byName))
+	}
+	runtime, remote, local := byName["当前生效配置"], byName["My subscription"], byName["Offline"]
+	if runtime.Error != "" || runtime.Nodes != 1 || !runtime.Current || runtime.Refreshable {
+		t.Fatalf("runtime config: %s", mustJSON(t, runtime))
+	}
+	if strings.Contains(string(runtime.Data), "mixed-port") || strings.Contains(string(runtime.Data), "private-controller-secret") {
+		t.Fatal("runtime import contains client settings")
+	}
+	if remote.Error != "" || remote.Nodes != 1 || !remote.Current || !remote.Refreshable || remote.URL != "https://subscription.example/private-subscription-token" {
+		t.Fatalf("remote profile: %s", mustJSON(t, remote))
+	}
+	if local.Error != "" || local.Nodes != 1 || local.Current || local.Refreshable {
+		t.Fatalf("local profile: %s", mustJSON(t, local))
+	}
+	view := mustJSON(t, byName)
+	for _, secret := range []string{root, "private-subscription-token", "private-controller-secret"} {
+		if strings.Contains(view, secret) {
+			t.Fatalf("display metadata leaked %s", secret)
+		}
+	}
+}
+
+func TestScanClashNyanpasuRuntimeFiles(t *testing.T) {
+	t.Run("2.x runtime directory", func(t *testing.T) {
+		root := t.TempDir()
+		// 2.x keeps core settings in the root clash-config.yaml; a missing node
+		// list there must not hide or shadow the runtime directory.
+		writeConfig(t, root, "application.yaml", "theme: system\n")
+		writeConfig(t, root, "clash-config.yaml", "mixed-port: 7890\nsecret: private-controller-secret\n")
+		writeConfig(t, root, "runtime/clash-config.yaml", testNode+"mixed-port: 7890\n")
+		writeConfig(t, root, "profiles.yaml", `current: subscription-a
+items:
+  - uid: subscription-a
+    name: Subscription A
+    type: config
+    config:
+      type: file
+      source:
+        type: remote
+        file: subscription-a.yaml
+        url: https://subscription.example/private-subscription-token
+        option: {with_proxy: false}
+      transforms: [normalize-nodes]
+  - uid: offline
+    name: Offline
+    type: config
+    config:
+      type: file
+      source:
+        type: local
+        binding: {type: managed, file: offline.yaml}
+  - uid: all
+    name: All
+    type: config
+    config: {type: composition, base: subscription-a, extend_proxies_from: [offline]}
+  - uid: normalize-nodes
+    name: Normalize Nodes
+    type: transform
+    transform:
+      type: overlay
+      source:
+        type: local
+        binding: {type: managed, file: normalize-nodes.yaml}
+`)
+		writeConfig(t, root, "profiles/subscription-a.yaml", testNode)
+		writeConfig(t, root, "profiles/offline.yaml", testNode)
+		writeConfig(t, root, "profiles/normalize-nodes.yaml", testNode)
+		configs := Scan([]Location{{"Clash Nyanpasu", root, Nyanpasu, ""}}, []byte("key"))
+		byName := map[string]Config{}
+		for _, c := range configs {
+			if c.Error != "" {
+				t.Fatalf("unexpected error entry: %s", mustJSON(t, c))
+			}
+			byName[c.Name] = c
+		}
+		if len(configs) != 3 || byName["当前生效配置"].Nodes != 1 || !byName["当前生效配置"].Current {
+			t.Fatalf("unexpected configs: %s", mustJSON(t, configs))
+		}
+		if a := byName["Subscription A"]; !a.Current || !a.Refreshable || a.Nodes != 1 {
+			t.Fatalf("remote profile: %s", mustJSON(t, a))
+		}
+		if o := byName["Offline"]; o.Current || o.Refreshable || o.Nodes != 1 {
+			t.Fatalf("local profile: %s", mustJSON(t, o))
+		}
+	})
+	t.Run("1.6 root runtime file", func(t *testing.T) {
+		root := t.TempDir()
+		writeConfig(t, root, "clash-config.yaml", testNode+"mixed-port: 7890\n")
+		configs := Scan([]Location{{"Clash Nyanpasu", root, Nyanpasu, ""}}, []byte("key"))
+		if len(configs) != 1 || configs[0].Error != "" || configs[0].Nodes != 1 || !configs[0].Current {
+			t.Fatalf("unexpected configs: %s", mustJSON(t, configs))
+		}
+	})
+	t.Run("no runtime nodes", func(t *testing.T) {
+		root := t.TempDir()
+		writeConfig(t, root, "clash-config.yaml", "mixed-port: 7890\n")
+		configs := Scan([]Location{{"Clash Nyanpasu", root, Nyanpasu, ""}}, []byte("key"))
+		if len(configs) != 1 || configs[0].Error == "" || configs[0].Name != "当前生效配置" {
+			t.Fatalf("unexpected configs: %s", mustJSON(t, configs))
+		}
+	})
+}
+
+func TestLocationsClashNyanpasu(t *testing.T) {
+	nyanpasu := func(locations []Location) []string {
+		var dirs []string
+		for _, loc := range locations {
+			if loc.Client == "Clash Nyanpasu" {
+				if loc.Layout != Nyanpasu {
+					t.Fatalf("unexpected layout: %+v", loc)
+				}
+				dirs = append(dirs, loc.Directory)
+			}
+		}
+		return dirs
+	}
+	home := "/home/person"
+	legacy := filepath.Join(home, ".config", "clash-nyanpasu")
+	for _, test := range []struct {
+		platform, dataHome, configHome string
+		want                           []string
+	}{
+		{"windows", "", "", []string{filepath.Join(home, "AppData", "Roaming", "Clash Nyanpasu", "config"), legacy}},
+		{"darwin", "", "", []string{filepath.Join(home, "Library", "Application Support", "Clash Nyanpasu", "config"), legacy}},
+		{"linux", "", "", []string{legacy}},
+		{"linux", "/custom/data", "/custom/config", []string{filepath.Join("/custom/config", "clash-nyanpasu"), legacy}},
+	} {
+		got := nyanpasu(Locations(test.platform, home, test.dataHome, test.configHome))
+		if strings.Join(got, "|") != strings.Join(test.want, "|") {
+			t.Fatalf("%s (%q): got %q, want %q", test.platform, test.configHome, got, test.want)
+		}
+	}
+}
+
+// #867: ClashX Meta's YAML under ~/.config/clash.meta is offered on macOS only.
+func TestScanClashXMetaOnMacOS(t *testing.T) {
+	home := t.TempDir()
+	writeConfig(t, filepath.Join(home, ".config", "clash.meta"), "config.yaml", testNode)
+	var found *Config
+	entries := Scan(Locations("darwin", home, "", ""), []byte("key"))
+	for i, e := range entries {
+		if e.Client == "ClashX Meta" && e.Name == "config.yaml" {
+			found = &entries[i]
+		}
+	}
+	if found == nil || found.Nodes != 1 || found.Error != "" {
+		t.Fatalf("ClashX Meta config not importable: %+v", entries)
+	}
+	custom := filepath.Join(t.TempDir(), "xdg")
+	var dirs []string
+	for _, loc := range Locations("darwin", home, "", custom) {
+		if loc.Client == "ClashX Meta" {
+			dirs = append(dirs, loc.Directory)
+		}
+	}
+	if want := filepath.Join(home, ".config", "clash.meta") + "|" + filepath.Join(custom, "clash.meta"); strings.Join(dirs, "|") != want {
+		t.Fatalf("ClashX Meta directories = %q, want %q", dirs, want)
+	}
+	for _, platform := range []string{"linux", "windows"} {
+		for _, loc := range Locations(platform, home, "", "") {
+			if loc.Client == "ClashX Meta" {
+				t.Fatalf("%s offers ClashX Meta: %+v", platform, loc)
+			}
+		}
+	}
+}
+
+func TestScanAbsoluteProviderPaths(t *testing.T) {
+	const cache = `proxies:
+  - {name: Residential, type: socks5, server: residential.example, port: 1080, password: private-provider-password}
+`
+	scan := func(t *testing.T, root, providerPath string) Config {
+		t.Helper()
+		writeConfig(t, root, "config.yaml", testNode+"proxy-providers:\n  demo: {path: '"+strings.ReplaceAll(providerPath, "'", "''")+"'}\n")
+		configs := Scan([]Location{{"FlClash", root, Plain, ""}}, []byte("session"))
+		if len(configs) != 1 || configs[0].Error != "" {
+			t.Fatalf("unexpected configs: %s", mustJSON(t, configs))
+		}
+		return configs[0]
+	}
+	t.Run("inside root", func(t *testing.T) {
+		root := t.TempDir()
+		writeConfig(t, root, "profiles/providers/demo/proxies/cache.yaml", cache)
+		c := scan(t, root, filepath.Join(root, "profiles", "providers", "demo", "proxies", "cache.yaml"))
+		if c.Nodes != 2 || c.Warning != "" || !strings.Contains(string(c.Data), "private-provider-password") {
+			t.Fatalf("absolute provider path inside root not read: %s", mustJSON(t, c))
+		}
+	})
+	t.Run("outside root", func(t *testing.T) {
+		root, outside := t.TempDir(), t.TempDir()
+		writeConfig(t, outside, "cache.yaml", cache)
+		c := scan(t, root, filepath.Join(outside, "cache.yaml"))
+		if c.Nodes != 1 || c.Warning == "" || strings.Contains(string(c.Data), "private-provider-password") {
+			t.Fatalf("absolute provider path outside root was read: %s", mustJSON(t, c))
+		}
+	})
+	t.Run("link escaping root", func(t *testing.T) {
+		root, outside := t.TempDir(), t.TempDir()
+		writeConfig(t, outside, "cache.yaml", cache)
+		if err := os.Symlink(outside, filepath.Join(root, "providers")); err != nil {
+			t.Skipf("cannot create symlink: %v", err)
+		}
+		c := scan(t, root, filepath.Join(root, "providers", "cache.yaml"))
+		if c.Nodes != 1 || c.Warning == "" || strings.Contains(string(c.Data), "private-provider-password") {
+			t.Fatalf("provider cache read through escaping link: %s", mustJSON(t, c))
+		}
+	})
 }

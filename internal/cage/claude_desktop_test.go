@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -105,6 +106,59 @@ func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
 	}
 }
 
+func TestAbsoluteDesktopOpenerUsesInstanceHandlers(t *testing.T) {
+	dir := t.TempDir()
+	id := strings.Repeat("a", 24)
+	home := "/home/test/.local/share/desktop-profiles/" + id + "/home"
+	runtime := "desktop-" + id
+	if err := os.Mkdir(filepath.Join(dir, runtime), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gio := filepath.Join(dir, "gio")
+	if err := os.WriteFile(gio, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.NewReplacer("/run/desktop-", "./desktop-", "/usr/bin/gio", "./gio").Replace(guestOpen)
+	for _, url := range []string{"https://example.com/login", "claude://callback?state=a&code=b"} {
+		for _, source := range []string{runtime, "."} {
+			cmd := exec.Command("sh", "-c", script, "open", url)
+			cmd.Dir = dir
+			cmd.Env = []string{"HOME=" + home, "XDG_RUNTIME_DIR=" + source, "PATH=."}
+			out, err := cmd.CombinedOutput()
+			if source == runtime {
+				if err != nil || string(out) != "open\n"+url+"\n" {
+					t.Fatalf("instance handoff: %q %v", out, err)
+				}
+			} else if err == nil || len(out) != 0 {
+				t.Fatalf("mismatched instance dispatched: %q %v", out, err)
+			}
+		}
+	}
+}
+
+func TestTailnetBrowserOpenPassesOnlyReturnSignal(t *testing.T) {
+	requirePOSIXGuestFixture(t)
+	bin := t.TempDir()
+	helper := filepath.Join(bin, "return-helper")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\""), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\nshift 4\nexec \"$@\""), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "id"), []byte("#!/bin/sh\nprintf '%s' \"$TEST_IDENTITY\""), 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.ReplaceAll(guestOpen, "/usr/local/bin/cage-tailnet", helper)
+	for _, identity := range []string{"cage", "cage-browser"} {
+		cmd := exec.Command("sh", "-c", script, "open", "tailscale://return?code=private-fixture")
+		cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin", "TEST_IDENTITY="+identity)
+		if out, err := cmd.CombinedOutput(); err != nil || string(out) != "--browser-return\n" {
+			t.Fatalf("unexpected handoff for %s: %q %v", identity, out, err)
+		}
+	}
+}
+
 func TestClaudeDesktopInstallerRejectsUntrustedKey(t *testing.T) {
 	requirePOSIXGuestFixture(t)
 	dir := t.TempDir()
@@ -144,5 +198,192 @@ func TestClaudeDesktopScriptsParse(t *testing.T) {
 				t.Fatalf("%v: %s", err, out)
 			}
 		})
+	}
+}
+
+func TestDesktopAuthBrowserHardeningAndNoIncognito(t *testing.T) {
+	requirePOSIXGuestFixture(t)
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	home := filepath.Join(dir, "home")
+	runtimeDir := filepath.Join(dir, "runtime")
+	for _, p := range []string{bin, home, runtimeDir} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scriptPath := filepath.Join(dir, "desktop-auth-browser.py")
+	if err := os.WriteFile(scriptPath, []byte(desktopAuthBrowser), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runtimeDir, "browser-language"), []byte("ja-JP\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	capture := filepath.Join(dir, "capture.json")
+	fakeChromium := "#!" + py + "\nimport json, os, pathlib, sys\n" +
+		"profile = ''\n" +
+		"for arg in sys.argv[1:]:\n" +
+		"    if arg.startswith('--user-data-dir='):\n" +
+		"        profile = arg.split('=', 1)[1]\n" +
+		"prefs = {}\n" +
+		"p = pathlib.Path(profile) / 'Default' / 'Preferences'\n" +
+		"if p.is_file():\n" +
+		"    prefs = json.loads(p.read_text(encoding='utf-8'))\n" +
+		"cage_keys = sorted(k for k in os.environ if k.upper().startswith('CAGE_'))\n" +
+		"pathlib.Path(os.environ['TEST_CAPTURE']).write_text(json.dumps({'args': sys.argv[1:], 'prefs': prefs, 'cage_keys': cage_keys, 'tz': os.environ.get('TZ', '')}), encoding='utf-8')\n"
+	if err := os.WriteFile(filepath.Join(bin, "chromium"), []byte(fakeChromium), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runCase := func(targetURL string) (args []string, prefs map[string]any, cageKeys []string, tz string) {
+		t.Helper()
+		_ = os.Remove(capture)
+		cmd := exec.Command(py, "-I", scriptPath, targetURL)
+		cmd.Env = []string{
+			"PATH=" + bin + ":/usr/bin:/bin",
+			"HOME=" + home,
+			"XDG_RUNTIME_DIR=" + runtimeDir,
+			"TZ=Asia/Tokyo",
+			"CAGE_LANGUAGE=en-US",
+			"CAGE_INTERNAL_MARKER=leak",
+			"TEST_CAPTURE=" + capture,
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("desktop-auth-browser.py failed: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(capture)
+		if err != nil {
+			t.Fatalf("capture missing: %v", err)
+		}
+		var got struct {
+			Args     []string       `json:"args"`
+			Prefs    map[string]any `json:"prefs"`
+			CageKeys []string       `json:"cage_keys"`
+			TZ       string         `json:"tz"`
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Args, got.Prefs, got.CageKeys, got.TZ
+	}
+
+	// Sign-in URL uses a disposable profile dir in XDG_RUNTIME_DIR, never --incognito,
+	// applies WebRTC/QUIC/AutomationControlled/lang flags, and strips CAGE_* env vars.
+	args, prefs, cageKeys, tz := runCase("https://claude.ai/oauth/authorize?state=test")
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--disable-quic",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--disable-blink-features=AutomationControlled",
+		"--lang=ja-JP",
+		"--accept-lang=ja-JP",
+		"--user-data-dir=" + filepath.Join(runtimeDir, "login-"),
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("sign-in args missing %q: %v", want, args)
+		}
+	}
+	if strings.Contains(joined, "--incognito") {
+		t.Fatalf("sign-in args must not enable --incognito: %v", args)
+	}
+	if len(cageKeys) != 0 {
+		t.Fatalf("CAGE_* env leaked into chromium: %v", cageKeys)
+	}
+	if tz != "Asia/Tokyo" {
+		t.Fatalf("TZ not preserved: %q", tz)
+	}
+	intl, _ := prefs["intl"].(map[string]any)
+	if intl["accept_languages"] != "ja-JP" || intl["selected_languages"] != "ja-JP" {
+		t.Fatalf("unexpected Preferences intl: %+v", prefs)
+	}
+	// Temp profile must be cleaned up after sign-in browser exits.
+	matches, _ := filepath.Glob(filepath.Join(runtimeDir, "login-*"))
+	if len(matches) != 0 {
+		t.Fatalf("temporary sign-in profile was not cleaned up: %v", matches)
+	}
+
+	// Regular URL reuses HOME/.config/chromium with the same hardening flags.
+	regArgs, _, regCageKeys, _ := runCase("https://example.org/docs")
+	regJoined := strings.Join(regArgs, " ")
+	for _, want := range []string{
+		"--user-data-dir=" + filepath.Join(home, ".config/chromium"),
+		"--disable-quic",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--disable-blink-features=AutomationControlled",
+		"--lang=ja-JP",
+		"--accept-lang=ja-JP",
+	} {
+		if !strings.Contains(regJoined, want) {
+			t.Fatalf("regular args missing %q: %v", want, regArgs)
+		}
+	}
+	if len(regCageKeys) != 0 {
+		t.Fatalf("CAGE_* env leaked into regular chromium: %v", regCageKeys)
+	}
+}
+
+func TestClaudeDesktopInstallerReportsKeptPartialDownload(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the installer Bash script runs in the Linux guest, not the Windows host")
+	}
+	dir := t.TempDir()
+	archives := filepath.Join(dir, "archives")
+	if err := os.MkdirAll(filepath.Join(archives, "partial"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, size := range map[string]int{"claude-desktop_1.0_arm64.deb": 3000, "libfoo_1_arm64.deb": 234, "lock": 99} {
+		if err := os.WriteFile(filepath.Join(archives, "partial", name), make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commands := map[string]string{
+		"sudo": "#!/bin/sh\ncase \"$1\" in env|find) exec \"$@\";; esac\necho blocked-privileged-operation >&2; exit 97\n",
+		"apt-get": `#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/apt-requests"
+case " $* " in
+  *" $FAIL_ACTION "*) echo 'E: Connection timed out' >&2; exit 100 ;;
+esac
+`,
+		"apt-config": "#!/bin/sh\nprintf \"archives='%s/'\\n\" \"$CAGE_TEST_ARCHIVES\"\n",
+		"systemctl":  "#!/bin/sh\nexit 3\n",
+		"flock":      "#!/bin/sh\nexit 0\n",
+		"dpkg":       "#!/bin/sh\necho arm64\n",
+	}
+	for name, body := range commands {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, action := range []string{"update", "install"} {
+		t.Run(action, func(t *testing.T) {
+			cmd := exec.Command("bash", "-s")
+			cmd.Stdin = strings.NewReader(ClaudeDesktopInstallScript())
+			cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "CAGE_TEST_ARCHIVES="+archives, "FAIL_ACTION="+action)
+			out, err := cmd.CombinedOutput()
+			marker := "APT_FAILED exit=100 command=apt-get " + action
+			if err == nil || !strings.Contains(string(out), marker) {
+				t.Fatalf("failure marker missing: %v\n%s", err, out)
+			}
+			if action == "install" && !strings.Contains(string(out), "APT_PARTIAL bytes=3234\n"+marker) ||
+				action == "update" && strings.Contains(string(out), "APT_PARTIAL") {
+				t.Fatalf("unexpected partial package evidence for %s:\n%s", action, out)
+			}
+		})
+	}
+	requests, err := os.ReadFile(filepath.Join(dir, "apt-requests"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(requests)), "\n") {
+		install := strings.Contains(line, " install ")
+		for _, option := range []string{"Acquire::Retries=3", "Acquire::http::Timeout=30", "Acquire::https::Timeout=30"} {
+			if strings.Contains(line, option) != install {
+				t.Fatalf("wrong retry policy: %s", line)
+			}
+		}
 	}
 }

@@ -47,7 +47,7 @@ func configureContainer(configPath string) error {
 	return json.NewEncoder(os.Stdout).Encode(map[string]bool{"configured": true})
 }
 
-func containerOperation(configPath string, args []string, cfg cage.Config) (bool, error) {
+func containerOperation(configPath string, args []string, cfg cage.Config, keepProxy bool) (bool, error) {
 	profile := filepath.Dir(configPath)
 	if !containerenv.Configured(profile) {
 		return false, nil
@@ -79,6 +79,9 @@ func containerOperation(configPath string, args []string, cfg cage.Config) (bool
 		}
 		if err := environment.Stop(ctx); err != nil {
 			return true, err
+		}
+		if keepProxy {
+			return true, nil
 		}
 		return true, managedproxy.Stop(profile)
 	case "list", "info":
@@ -120,7 +123,7 @@ func containerOperation(configPath string, args []string, cfg cage.Config) (bool
 		return true, err
 	}
 	if needsServices {
-		if err := workbench.StartGuestServices(ctx, configPath, cfg, os.Stdout, os.Stderr); err != nil {
+		if err := workbench.StartGuestServices(ctx, configPath, os.Stdout, os.Stderr); err != nil {
 			return true, err
 		}
 	}
@@ -129,7 +132,7 @@ func containerOperation(configPath string, args []string, cfg cage.Config) (bool
 		fmt.Println("Cage 容器服务已启动；通过网络检查后才会放行外网。")
 		return true, nil
 	case "update-tools":
-		return true, workbench.RunMaintenanceScript(ctx, configPath, cage.ToolsUpdateScript(), os.Stdout, os.Stderr)
+		return true, workbench.RunMaintenanceScript(ctx, configPath, cage.ToolsUpdateScriptFor(os.Getenv(cage.InstallTLS12Env) == "1"), os.Stdout, os.Stderr)
 	case "login":
 		return true, workbench.RunEnvironmentCommand(ctx, configPath, []string{"claude", "auth", "login"}, os.Stdin, os.Stdout, os.Stderr, true)
 	case "shell":

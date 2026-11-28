@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -16,26 +18,41 @@ import (
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/diagnostics"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/sylvinus/agent-vm/internal/usererror"
 )
 
 var (
-	validateProxyCore = managedproxy.Validate
-	startProxyCore    = managedproxy.Start
-	fetchProxySource  = managedproxy.Fetch
+	validateProxyCore    = managedproxy.Validate
+	startProxyCore       = managedproxy.Start
+	fetchProxySource     = managedproxy.Fetch
+	proxyCorePath        = managedproxy.CorePath
+	readRelayGroupActive = func(ctx context.Context, profile, groupName string) string {
+		var pg struct {
+			Now string `json:"now"`
+		}
+		if err := managedproxy.API(ctx, profile, "GET", "/proxies/"+url.PathEscape(groupName), nil, &pg); err != nil {
+			return ""
+		}
+		return pg.Now
+	}
 )
 
 type proxyInput struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	URL          string   `json:"url"`
-	Content      string   `json:"content"`
-	Interval     int      `json:"interval_hours"`
-	HostDownload bool     `json:"host_download"` // Accepted for older clients. Subscription URLs always use the host network.
-	NodeID       string   `json:"node_id"`
-	NodeIDs      []string `json:"node_ids"`
-	Port         int      `json:"port"`
-	Server       string   `json:"server"`
-	ServerPort   int      `json:"server_port"`
+	ID           string                  `json:"id"`
+	Name         string                  `json:"name"`
+	URL          string                  `json:"url"`
+	Content      string                  `json:"content"`
+	Interval     int                     `json:"interval_hours"`
+	HostDownload bool                    `json:"host_download"`
+	NodeID       string                  `json:"node_id"`
+	NodeIDs      []string                `json:"node_ids"`
+	Hops         []managedproxy.RouteHop `json:"hops"`
+	Port         int                     `json:"port"`
+	Server       string                  `json:"server"`
+	ServerPort   int                     `json:"server_port"`
+	// Action may repeat the operation named by the request path, which
+	// scripted callers tend to send (#763); a different value is rejected.
+	Action string `json:"action"`
 }
 
 func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +66,7 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
+	blocked := p.BlockedNodes()
 	sources := []any{}
 	for _, src := range p.Sources {
 		nodes := []any{}
@@ -59,7 +77,9 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 				// address. Credentials and other options are never returned.
 				node["server"], node["port"] = n.Config["server"], n.Config["port"]
 			}
-
+			if reason := blocked[n.ID]; reason != "" {
+				node["blocked_reason"] = reason
+			}
 			nodes = append(nodes, node)
 		}
 		host := ""
@@ -102,16 +122,41 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 	if running {
 		_ = managedproxy.API(ctx, s.profile, "GET", "/version", nil, &version)
 	}
-	_, coreErr := managedproxy.CorePath()
+	_, coreErr := proxyCorePath()
+	coreError := ""
+	if coreErr != nil {
+		coreError = coreErr.Error()
+	}
 	route, routeErr := p.Route()
 	if route == nil {
 		route = append([]string{}, p.Chain...)
 	}
+	routeHops, hopErr := p.ResolveRoute()
+	if hopErr != nil {
+		routeHops = make([]managedproxy.ResolvedHop, 0, len(p.RouteHops))
+		for _, hop := range p.RouteHops {
+			routeHops = append(routeHops, managedproxy.ResolvedHop{NodeID: hop.NodeID, Relay: hop.Relay})
+		}
+		if len(routeHops) == 0 && len(route) > 0 {
+			for _, id := range route {
+				routeHops = append(routeHops, managedproxy.ResolvedHop{NodeID: id})
+			}
+		}
+	} else if running {
+		for i := range routeHops {
+			if routeHops[i].Relay != nil && routeHops[i].GroupName != "" {
+				routeHops[i].ActiveNodeID = readRelayGroupActive(ctx, s.profile, routeHops[i].GroupName)
+			}
+		}
+	}
 	routeError := ""
 	if routeErr != nil && selected {
 		routeError = routeErr.Error()
+		if errors.Is(routeErr, managedproxy.ErrLocalProxyNode) {
+			state, label = "migration_required", "需要迁移代理节点"
+		}
 	}
-	jsonReply(w, map[string]any{"route": route, "route_error": routeError, "sources": sources, "selected": p.Selected, "port": p.Port, "running": running, "active": active, "state": state, "state_label": label, "network_open": state == "ready", "core_available": coreErr == nil, "version": version.Version, "revision": p.Revision, "bootstrap_dns": strings.Join(p.NodeResolvers(), "、"), "udp_blocked": true, "ipv6_blocked": true})
+	jsonReply(w, map[string]any{"route": route, "route_hops": routeHops, "route_error": routeError, "sources": sources, "selected": p.Selected, "port": p.Port, "running": running, "active": active, "state": state, "state_label": label, "network_open": state == "ready", "core_available": coreErr == nil, "core_error": coreError, "version": version.Version, "revision": p.Revision, "bootstrap_dns": strings.Join(p.NodeResolvers(), "、"), "udp_blocked": true, "ipv6_blocked": true})
 }
 func (s *Server) proxyMutation(w http.ResponseWriter, r *http.Request) {
 	if r.PathValue("action") == "import-local" && !s.requireLocalConfigAccess(w, r) {
@@ -127,11 +172,137 @@ func (s *Server) proxyMutation(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if input.Action != "" && input.Action != action {
+		http.Error(w, "字段 action 与请求路径不一致：此接口执行 "+action+"，可省略 action", http.StatusBadRequest)
+		return
+	}
+	if err := checkProxyInput(action, input); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if proxyCoreActions[action] {
+		if _, err := proxyCorePath(); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+	}
 	s.mu.Lock()
 	pauseVersion := s.safety.pauseVersion
 	s.mu.Unlock()
 	s.launchRequest(w, r, "proxy", func() error { return s.changeProxy(action, input, &pauseVersion) })
 }
+
+// Every operation that validates or starts the bundled core fails before a job
+// is queued when the core is missing; delete, edit and stop still work.
+var proxyCoreActions = map[string]bool{"import": true, "import-local": true, "refresh": true, "edit-node": true, "select": true, "restart": true, "route": true}
+
+// checkProxyInput rejects malformed input synchronously, so API callers get a
+// 4xx instead of an accepted job that fails. Messages already shown by the
+// workbench keep their wording, and translation. Checks against saved sources
+// and nodes stay in changeProxy, which runs serialized with other operations.
+func checkProxyInput(action string, in proxyInput) error {
+	switch action {
+	case "import":
+		if in.ID != "" {
+			return errors.New("proxy.import 不按 id 导入：GET /api/proxy/local-configs 列出的配置只能在本机 Cage 窗口中导入；请在 content 中提供整份配置，或在 url 中提供订阅链接")
+		}
+		if name := strings.TrimSpace(in.Name); name == "" || len(name) > 100 {
+			return errors.New("请填写 1–100 字节的来源名称")
+		}
+		if in.Interval < 0 || in.Interval > 168 {
+			return errors.New("更新间隔应为 0–168 小时，0 表示手动更新")
+		}
+		if in.URL == "" && strings.TrimSpace(in.Content) == "" {
+			return errors.New("缺少 content 或 url：content 填写整份 Clash/Mihomo 配置或节点分享链接文本，url 填写 HTTPS 订阅链接")
+		}
+		if in.URL != "" && !subscriptionURL(in.URL) {
+			return errors.New("订阅需要完整的 HTTPS 网址，不支持地址内用户名和密码")
+		}
+		if len(in.Content) > managedproxy.MaxImport {
+			return errors.New("配置为空或超过 8 MiB")
+		}
+	case "import-local":
+		if in.ID == "" {
+			return errors.New("缺少 id：请填写 GET /api/proxy/local-configs 返回的配置 id")
+		}
+	case "refresh", "edit", "edit-node", "delete":
+		if in.ID == "" {
+			return errors.New("缺少 id：请填写 proxy.status 返回的来源 id")
+		}
+		if len(in.Content) > managedproxy.MaxImport {
+			return errors.New("配置为空或超过 8 MiB")
+		}
+		if action == "edit" {
+			if strings.TrimSpace(in.Name) == "" || len(in.Name) > 100 || in.Interval < 0 || in.Interval > 168 {
+				return errors.New("名称或更新间隔无效")
+			}
+			if in.URL != "" && !subscriptionURL(in.URL) {
+				return errors.New("订阅需要完整的 HTTPS 网址")
+			}
+		}
+		if action == "edit-node" {
+			if in.NodeID == "" {
+				return errors.New("缺少 node_id：请填写 proxy.status 返回的节点 ID")
+			}
+			server := strings.Trim(strings.TrimSpace(in.Server), "[]")
+			if len(server) > 253 || net.ParseIP(server) == nil && !nodeHostname.MatchString(server) {
+				return errors.New("服务器地址无效，请填写 IP 地址或域名")
+			}
+			if in.ServerPort < 1 || in.ServerPort > 65535 {
+				return errors.New("节点端口应为 1–65535")
+			}
+		}
+	case "select":
+		if len(in.NodeIDs) > 0 || len(in.Hops) > 0 {
+			return errors.New("proxy.select 只接受 node_id；多跳代理链请使用 proxy.route 的 node_ids 或 hops")
+		}
+		if in.NodeID == "" {
+			return errors.New("缺少 node_id：请填写 proxy.status 返回的节点 ID")
+		}
+	case "route":
+		if in.NodeID != "" {
+			return errors.New("proxy.route 只接受 node_ids 或 hops：按入口到最终出口的顺序填写节点 ID 或中转组")
+		}
+		if len(in.NodeIDs) > 0 && len(in.Hops) > 0 {
+			return errors.New("node_ids 与 hops 只能填写一个")
+		}
+		if len(in.NodeIDs) == 0 && len(in.Hops) == 0 {
+			return errors.New("请至少选择一个最终出口")
+		}
+		if len(in.Hops) > 0 {
+			if in.Hops[len(in.Hops)-1].Relay != nil {
+				return errors.New("最终出口必须为单个固定节点，不能使用自动切换组")
+			}
+			for _, hop := range in.Hops {
+				hasNode := hop.NodeID != ""
+				hasRelay := hop.Relay != nil
+				if hasNode == hasRelay {
+					return errors.New("代理链配置无效，请重新配置代理")
+				}
+				if hasRelay {
+					if hop.Relay.Strategy != managedproxy.RelayStrategyFallback && hop.Relay.Strategy != managedproxy.RelayStrategyURLTest {
+						return errors.New("自动切换中转策略无效，请选择故障转移或最低延迟")
+					}
+					hasSource := strings.TrimSpace(hop.Relay.SourceID) != ""
+					hasNodes := len(hop.Relay.NodeIDs) > 0
+					if hasSource == hasNodes {
+						return errors.New("自动切换中转组需要指定来源或自选节点列表")
+					}
+				}
+			}
+		}
+	}
+	if (action == "select" || action == "restart" || action == "route") && in.Port != 0 && (in.Port < 1024 || in.Port > 65535) {
+		return errors.New("代理端口应为 1024–65535")
+	}
+	return nil
+}
+
+func subscriptionURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == ""
+}
+
 func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64) error {
 	p, err := managedproxy.Load(s.profile)
 	if err != nil {
@@ -158,21 +329,37 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 	}
 	if action == "select" || action == "restart" || action == "route" {
 		if action == "route" {
-			if len(in.NodeIDs) == 0 {
-				return errors.New("请至少选择一个最终出口")
-			}
-			p.Chain = append([]string(nil), in.NodeIDs...)
-			p.Selected = p.Chain[len(p.Chain)-1]
-			if _, err := p.Route(); err != nil {
-				return err
+			if len(in.Hops) > 0 {
+				if err := p.SetRouteHops(in.Hops); err != nil {
+					return err
+				}
+			} else {
+				if len(in.NodeIDs) == 0 {
+					return errors.New("请至少选择一个最终出口")
+				}
+				p.Chain = append([]string(nil), in.NodeIDs...)
+				p.Selected = p.Chain[len(p.Chain)-1]
+				p.RouteHops = nil
+				// A one-node route is the interface's single-exit mode. It keeps
+				// the exit's imported dialer-proxy hops, as select does, instead of
+				// overriding them with a direct connection (#345).
+				if len(p.Chain) == 1 {
+					p.Chain = nil
+				}
+				if _, err := p.Route(); err != nil {
+					return err
+				}
 			}
 		}
 		if action == "select" {
 			if _, ok := p.Find(in.NodeID); !ok {
 				return errors.New("所选节点已不存在，请刷新列表")
 			}
+			// select 表示单节点出口：替换（而非改写）现有链，避免把所选节点
+			// 追加到已含该节点的链里造成重复；需要多跳请使用 route。
 			p.Selected = in.NodeID
-			p.Chain = []string{in.NodeID}
+			p.Chain = nil
+			p.RouteHops = nil
 		}
 		if in.Port != 0 {
 			if in.Port < 1024 || in.Port > 65535 {
@@ -182,6 +369,8 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		}
 		return s.applyProxy(p, cfg, resumeVersion, action != "restart")
 	}
+	_, oldRouteErr := p.Route()
+	migrating := errors.Is(oldRouteErr, managedproxy.ErrLocalProxyNode)
 	index := -1
 	for i, src := range p.Sources {
 		if src.ID == in.ID {
@@ -189,23 +378,22 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			break
 		}
 	}
+	prunedRelayNodes := 0
 	if action == "delete" {
 		if index < 0 {
 			return errors.New("订阅来源不存在")
 		}
-		if len(p.Chain) > 1 {
-			for _, id := range p.Chain {
-				for _, n := range p.Sources[index].Nodes {
-					if n.ID == id {
-						return errors.New("该来源包含当前代理链中的节点，请先选择并应用其他来源的节点")
-					}
-				}
+		if p.UsesSource(p.Sources[index].ID) {
+			if p.HasRelayGroups() {
+				return errors.New("该来源正用于当前代理链或自动切换中转组，请先选择并应用其他路由")
 			}
+			return errors.New("该来源包含当前代理链中的节点，请先选择并应用其他来源的节点")
 		}
 		p.Sources = append(p.Sources[:index], p.Sources[index+1:]...)
 		if _, ok := p.Find(p.Selected); !ok {
 			p.Selected = ""
 			p.Chain = nil
+			p.RouteHops = nil
 		}
 	} else if action == "edit-node" {
 		// Address and port of a locally imported node can change in place; the
@@ -299,16 +487,20 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 				return err
 			}
 		}
-		if err = p.Import(in.Name, in.URL, data, in.ID, in.Interval, usage); err != nil {
+		if prunedRelayNodes, err = p.ImportWithPruned(in.Name, in.URL, data, in.ID, in.Interval, usage); err != nil {
 			s.proxySourceFailure(in.ID, err)
 			return err
 		}
 		candidate := p
-		if candidate.Selected == "" {
-			candidate.Selected = candidate.Sources[0].Nodes[0].ID
-		}
-		if _, ok := candidate.Find(candidate.Selected); !ok {
-			candidate.Selected = candidate.Sources[0].Nodes[0].ID
+		if _, ok := candidate.Find(candidate.Selected); !ok || migrating {
+			// Validate new nodes without switching the saved environment chain.
+			added := p.Sources[len(p.Sources)-1]
+			if index >= 0 && in.ID != "" {
+				added = p.Sources[index]
+			}
+			candidate.Selected = added.Nodes[0].ID
+			candidate.Chain = nil
+			candidate.RouteHops = nil
 		}
 		if err = validateProxyCore(ctx, s.profile, candidate); err != nil {
 			s.proxySourceFailure(in.ID, err)
@@ -318,7 +510,12 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			p.Selected = ""
 		}
 	}
-	if cfg.ProxyRevision != "" && cfg.ProxyURL == p.Endpoint() {
+	if migrating {
+		// Even a refreshed node with the same ID must be explicitly applied.
+		p.Revision = ""
+		return p.Save(s.profile)
+	}
+	if cfg.ProxyRevision != "" && cfg.ProxyRevision == p.Revision && cfg.ProxyURL == p.Endpoint() {
 		if p.Selected == "" {
 			if err = s.closeProxyGate("当前节点已被移除，请选择新节点"); err != nil {
 				return err
@@ -328,9 +525,21 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			}
 			return p.Save(s.profile)
 		}
-		return s.applyProxy(p, cfg, resumeVersion, false)
+		if err = s.applyProxy(p, cfg, resumeVersion, false); err != nil {
+			return err
+		}
+		if prunedRelayNodes > 0 {
+			s.setMessage(fmt.Sprintf("已更新订阅，并从中转组自动移除 %d 个已下线候选节点", prunedRelayNodes))
+		}
+		return nil
 	}
-	return p.Save(s.profile)
+	if err = p.Save(s.profile); err != nil {
+		return err
+	}
+	if prunedRelayNodes > 0 {
+		s.setMessage(fmt.Sprintf("已更新订阅，并从中转组自动移除 %d 个已下线候选节点", prunedRelayNodes))
+	}
+	return nil
 }
 
 func (s *Server) proxySourceFailure(id string, failure error) {
@@ -395,6 +604,8 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 		if returned != nil && !committed {
 			_ = previous.Save(s.profile)
 			_ = writePrivate(s.configPath, old)
+		} else if returned != nil && !errors.Is(returned, context.Canceled) {
+			returned = fmt.Errorf("代理节点已保存，外网尚未恢复；请重新检查联网条件：%w", usererror.Display("恢复联网", returned, "请重新检测；仍失败时导出诊断包。"))
 		}
 	}()
 	p.Revision = managedproxy.Token()
@@ -412,6 +623,7 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 		return err
 	}
 	committed = true
+	s.jobs.execution().settingsSaved()
 	if resumeVersion != nil {
 		if err := s.resumeNetworkIntentAt(*resumeVersion); err != nil {
 			return err
@@ -421,6 +633,8 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 	// Only a user request may resume networking, and a later pause wins even
 	// when it arrived while subscription download or core startup was pending.
 	paused := s.networkPaused
+	s.proxyNetworkLost = false
+	s.proxyNetworkRetry = time.Time{}
 	s.exitProbeError = ""
 	s.locationError = ""
 	s.location = nil
@@ -495,6 +709,14 @@ func (s *Server) proxyDelay(w http.ResponseWriter, r *http.Request) {
 			requestError(w, errors.New("节点不存在"))
 			return
 		}
+		if reason := p.BlockedNodes()[in.NodeID]; reason != "" {
+			requestError(w, errors.New(reason))
+			return
+		}
+		if err := s.ensureProxyInterfaceBeforeUse(r.Context()); err != nil {
+			requestError(w, err)
+			return
+		}
 		delay, err := measureProxyDelay(r.Context(), s.profile, in.NodeID)
 		if err != nil {
 			requestError(w, err)
@@ -523,6 +745,11 @@ func (s *Server) proxyDelay(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[id] = true
 	}
+	if err := s.ensureProxyInterfaceBeforeUse(r.Context()); err != nil {
+		requestError(w, err)
+		return
+	}
+	blocked := p.BlockedNodes()
 	results := make([]proxyDelayResult, len(in.NodeIDs))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
@@ -532,6 +759,10 @@ func (s *Server) proxyDelay(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			for i := range jobs {
 				id := in.NodeIDs[i]
+				if reason := blocked[id]; reason != "" {
+					results[i] = proxyDelayResult{NodeID: id, Error: reason}
+					continue
+				}
 				delay, err := measureProxyDelay(r.Context(), s.profile, id)
 				results[i] = proxyDelayResult{NodeID: id, Delay: delay}
 				if err != nil {
@@ -603,10 +834,21 @@ func (s *Server) proxyLogs(w http.ResponseWriter, r *http.Request) {
 	// Whitelisted lifecycle messages avoid publishing upstream raw log lines,
 	// which can contain subscription secrets, credentials and host paths.
 	lines := []string{"客机公网 UDP、IPv6、ICMP：阻断", "业务 DNS：经选定节点转发", "代理基础设施 DNS：" + strings.Join(p.NodeResolvers(), "、") + "（主机网络，并行查询）"}
-	if managedproxy.Running(r.Context(), s.profile, p) {
+	if proxyInterfaceCoreRunning(r.Context(), s.profile, p) {
 		lines = append(lines, "内置核心运行中；已读回当前节点选择")
+		if p.HasRelayGroups() {
+			lines = append(lines, "中转自动切换：已启用（最终出口保持固定）")
+		}
+		if cfg, cfgErr := loadConfig(s.configPath); cfgErr == nil && s.proxyStore.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision) == nil {
+			if bindErr := s.checkProxyInterfaceBinding(r.Context()); bindErr != nil && !os.IsNotExist(bindErr) {
+				lines = append(lines, bindErr.Error())
+			}
+		}
 	} else {
 		lines = append(lines, "内置核心未就绪；不会直连回退")
+		if _, err := proxyCorePath(); err != nil {
+			lines = append(lines, err.Error())
+		}
 	}
 	for _, src := range p.Sources {
 		lines = append(lines, src.Updated.Format("2006-01-02 15:04")+" · "+src.Name+" · "+src.Error)
@@ -628,10 +870,49 @@ func (s *Server) refreshProxySubscriptions() {
 	}
 	for _, src := range p.Sources {
 		if src.URL != "" && src.Interval > 0 && time.Since(src.Updated) >= time.Duration(src.Interval)*time.Hour && time.Since(src.Attempted) > 15*time.Minute {
+			if _, err := p.Route(); errors.Is(err, managedproxy.ErrLocalProxyNode) {
+				return
+			}
+			// Automatic refresh never opts into a host-network fallback.
 			_, _ = s.submitJob("proxy-update", func() error { return s.changeProxy("refresh", proxyInput{ID: src.ID}, nil) })
 			return
 		}
 	}
+}
+
+// Before serving requests, retire an older core that could still expose local
+// nodes through the environment group or through per-account credentials.
+func (s *Server) retireLocalProxyCore() error {
+	path := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
+	file, statErr := os.Stat(path)
+	if statErr != nil {
+		return nil
+	}
+	_, err := managedproxy.BoundInterface(path)
+	if !errors.Is(err, managedproxy.ErrLocalProxyNode) {
+		return nil
+	}
+	_ = s.closeProxyGate(err.Error())
+	// CLI operations can replace the generated file while the gate is closing.
+	current, err := os.Stat(path)
+	if err != nil || !os.SameFile(file, current) {
+		return nil
+	}
+	if err := managedproxy.Stop(s.profile); err != nil {
+		return err
+	}
+	// The source records used for migration remain in sources.json. Without
+	// the retired runtime the next core start must render the filtered store.
+	if current, err := os.Stat(path); err == nil && os.SameFile(file, current) {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.proxyNetworkLost = true
+	s.proxyInterfaceLost, s.proxyInterfaceError = false, ""
+	s.mu.Unlock()
+	return nil
 }
 
 const proxyNotReadyReason = "内置代理未就绪；外网保持关闭"
@@ -660,6 +941,9 @@ func (s *Server) checkProxyHealthWith(runningStage func(context.Context, string,
 	stage := ""
 	if err != nil {
 		stage = "store.load"
+	} else if _, routeErr := p.Route(); errors.Is(routeErr, managedproxy.ErrLocalProxyNode) {
+		reason = routeErr.Error()
+		stage = "route.local_node"
 	} else if s.proxyStore.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision) != nil {
 		stage = "store.unapplied"
 	} else if stage = runningStage(ctx, s.profile, p); stage == "" {

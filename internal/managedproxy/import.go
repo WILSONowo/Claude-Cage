@@ -22,6 +22,22 @@ type NodeIssue struct {
 	Reason string `json:"reason"`
 }
 
+// clientOnlyTypes are node types that only a client's own modified core
+// understands. The bundled Mihomo cannot parse them, so the skip reason names
+// the client and the migration path instead of a generic unsupported protocol.
+var clientOnlyTypes = map[string]string{
+	"ninja": "Clash Verge Ninja 专用的 ninja 协议，Cage 随附的标准 Mihomo 核心无法解析，请向服务商获取同一出口的标准 Mihomo 节点后重新导入",
+	"nexo":  "Clash Neo 专用的 nexo 协议，Cage 随附的标准 Mihomo 核心无法解析，请向服务商获取同一出口的标准 Mihomo 节点后重新导入",
+}
+
+// unsupportedCoreTypes are standard Mihomo types that Cage deliberately does
+// not import. masque needs an inline ECDSA private-key, which the import
+// boundary rejects as a possible local file reference, and runs its own
+// userspace network stack.
+var unsupportedCoreTypes = map[string]string{
+	"masque": "MASQUE 节点暂不支持：Cage 目前不能导入 masque 协议节点，请向服务商获取同一出口的其他协议节点后重新导入",
+}
+
 // Parse enforces Cage's import boundaries. Call Validate before committing a
 // candidate source; protocol parameters are interpreted by the bundled core.
 // Store.Import also retains skipped-node details.
@@ -37,9 +53,10 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		return nil, nil, errors.New("配置为空或超过 8 MiB")
 	}
 	var input struct {
-		Proxies []map[string]any `yaml:"proxies"`
-		Payload []map[string]any `yaml:"payload"`
-		Groups  []map[string]any `yaml:"proxy-groups"`
+		Proxies   []map[string]any `yaml:"proxies"`
+		Payload   []map[string]any `yaml:"payload"`
+		Groups    []map[string]any `yaml:"proxy-groups"`
+		Providers yaml.Node        `yaml:"proxy-providers"`
 	}
 	yamlErr := yaml.Unmarshal(data, &input)
 	var proxies []map[string]any
@@ -49,6 +66,10 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		if len(proxies) == 0 {
 			proxies = input.Payload
 		}
+		inline, inlineReasons := inlineProviderNodes(&input.Providers)
+		presetReasons = make([]string, len(proxies), len(proxies)+len(inline))
+		proxies = append(proxies, inline...)
+		presetReasons = append(presetReasons, inlineReasons...)
 	}
 	if len(proxies) == 0 {
 		// Share-link lists, plain or Base64, are a YAML scalar or an error.
@@ -74,6 +95,8 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		name, _ := p["name"].(string)
 		counts[name]++
 	}
+	local := newLocalServers()
+	localCount := 0
 	issues := make([]NodeIssue, len(proxies))
 	names := map[string]string{}
 	indexes := map[string]int{}
@@ -90,7 +113,7 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 			issue.Type = typ
 		}
 		switch {
-		case i < len(presetReasons) && presetReasons[i] != "":
+		case presetReasons[i] != "":
 			issue.Reason = presetReasons[i]
 		case keyErrors[i] != nil:
 			issue.Reason = keyErrors[i].Error()
@@ -100,8 +123,17 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 			issue.Reason = "节点名称重复，无法确定代理链引用"
 		case !types[typ]:
 			issue.Reason = "节点协议暂不支持"
+			// A known client-only type is a fixed name, safe to report.
+			if known := strings.ToLower(typ); clientOnlyTypes[known] != "" {
+				issue.Type, issue.Reason = known, clientOnlyTypes[known]
+			} else if unsupportedCoreTypes[known] != "" {
+				issue.Type, issue.Reason = known, unsupportedCoreTypes[known]
+			}
 		case server == "" || len(server) > 253:
 			issue.Reason = "节点服务器缺失或过长"
+		case local.contains(server):
+			localCount++
+			issue.Reason = ErrLocalProxyNode.Error()
 		default:
 			if err := normalizeWebSocket(p); err != nil {
 				issue.Reason = err.Error()
@@ -181,6 +213,9 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		}
 	}
 	if len(out) == 0 {
+		if localCount == len(proxies) {
+			return nil, skipped, ErrLocalProxyNode
+		}
 		var details []string
 		for _, issue := range skipped[:min(3, len(skipped))] {
 			details = append(details, fmt.Sprintf("第 %d 个节点 %q：%s", issue.Index, issue.Name, issue.Reason))
@@ -188,6 +223,102 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		return nil, skipped, fmt.Errorf("没有可导入的节点，已跳过 %d 个；%s", len(skipped), strings.Join(details, "；"))
 	}
 	return out, skipped, nil
+}
+
+// singleNodeGroups maps each proxy group to its members when the group lists
+// them explicitly. Groups that add members from providers or filters are left
+// out, so their membership is never guessed.
+func singleNodeGroups(groups []map[string]any) map[string][]string {
+	out := map[string][]string{}
+	for _, g := range groups {
+		name, _ := g["name"].(string)
+		raw, _ := g["proxies"].([]any)
+		if name == "" || len(raw) == 0 {
+			continue
+		}
+		dynamic := false
+		for key := range g {
+			switch optionKey(key) {
+			case "use", "include-all", "include-all-proxies", "include-all-providers", "filter", "exclude-filter", "exclude-type":
+				dynamic = true
+			}
+		}
+		if dynamic {
+			continue
+		}
+		members := make([]string, 0, len(raw))
+		for _, m := range raw {
+			member, ok := m.(string)
+			if !ok {
+				members = nil
+				break
+			}
+			members = append(members, member)
+		}
+		if members != nil {
+			if _, duplicate := out[name]; duplicate {
+				out[name] = nil
+				continue
+			}
+			out[name] = members
+		}
+	}
+	return out
+}
+
+// resolveGroupNode follows a dialer-proxy that names a group with exactly one
+// member until it reaches a node of this source. Groups with several members,
+// DIRECT, missing members and cycles are not resolved: the chosen hop of such a
+// group depends on runtime selection, which an imported node cannot carry.
+func resolveGroupNode(target string, groups map[string][]string, names map[string]string) string {
+	for range 8 {
+		members, ok := groups[target]
+		if !ok || len(members) != 1 {
+			return ""
+		}
+		target = members[0]
+		if names[target] != "" {
+			return target
+		}
+	}
+	return ""
+}
+
+// inlineProviderNodes reads nodes from inline proxy-providers in file order.
+// Remote and file providers are not fetched. An inline provider whose override
+// or filters would rewrite or drop its nodes is reported instead of imported,
+// because Cage would otherwise apply them differently from the source client.
+func inlineProviderNodes(node *yaml.Node) ([]map[string]any, []string) {
+	if node.Kind != yaml.MappingNode {
+		return nil, nil
+	}
+	var nodes []map[string]any
+	var reasons []string
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		var provider struct {
+			Type    string           `yaml:"type"`
+			Payload []map[string]any `yaml:"payload"`
+			Rest    map[string]any   `yaml:",inline"`
+		}
+		if node.Content[i+1].Decode(&provider) != nil || !strings.EqualFold(provider.Type, "inline") {
+			continue
+		}
+		reason := ""
+		for key := range provider.Rest {
+			switch optionKey(key) {
+			case "override", "filter", "exclude-filter", "exclude-type":
+				reason = "inline provider 设置了 override 或过滤规则，暂不支持；请展开为顶层 proxies 后再导入"
+			}
+		}
+		for _, p := range provider.Payload {
+			if p == nil {
+				p = map[string]any{}
+			}
+			nodes = append(nodes, p)
+			reasons = append(reasons, reason)
+		}
+	}
+	return nodes, reasons
 }
 
 // Mihomo's decoder matches keys case-insensitively and treats '_' as '-'.
@@ -401,63 +532,4 @@ func hysteria2Pin(raw any) (string, error) {
 		return "", errors.New("invalid pin")
 	}
 	return hex.EncodeToString(pin), nil
-}
-
-// singleNodeGroups maps each proxy group to its members when the group lists
-// them explicitly. Groups that add members from providers or filters are left
-// out, so their membership is never guessed.
-func singleNodeGroups(groups []map[string]any) map[string][]string {
-	out := map[string][]string{}
-	for _, g := range groups {
-		name, _ := g["name"].(string)
-		raw, _ := g["proxies"].([]any)
-		if name == "" || len(raw) == 0 {
-			continue
-		}
-		dynamic := false
-		for key := range g {
-			switch optionKey(key) {
-			case "use", "include-all", "include-all-proxies", "include-all-providers", "filter", "exclude-filter", "exclude-type":
-				dynamic = true
-			}
-		}
-		if dynamic {
-			continue
-		}
-		members := make([]string, 0, len(raw))
-		for _, m := range raw {
-			member, ok := m.(string)
-			if !ok {
-				members = nil
-				break
-			}
-			members = append(members, member)
-		}
-		if members != nil {
-			if _, duplicate := out[name]; duplicate {
-				out[name] = nil
-				continue
-			}
-			out[name] = members
-		}
-	}
-	return out
-}
-
-// resolveGroupNode follows a dialer-proxy that names a group with exactly one
-// member until it reaches a node of this source. Groups with several members,
-// DIRECT, missing members and cycles are not resolved: the chosen hop of such a
-// group depends on runtime selection, which an imported node cannot carry.
-func resolveGroupNode(target string, groups map[string][]string, names map[string]string) string {
-	for range 8 {
-		members, ok := groups[target]
-		if !ok || len(members) != 1 {
-			return ""
-		}
-		target = members[0]
-		if names[target] != "" {
-			return target
-		}
-	}
-	return ""
 }

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Remove Cage bundles only after the caller has verified the replacement.
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { lstat, readdir, realpath, rm } from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./is-main-module.mjs";
 
 const bundleID = "io.github.lee-xeo.claude-cage";
 function isCage(bundle) {
@@ -24,9 +25,14 @@ function isCage(bundle) {
   }
 }
 function inUse(bundle) {
-  const files = ["Contents/MacOS/Cage", "Contents/Resources/cage"].map((file) => path.join(bundle, file));
+  const files = ["Contents/MacOS/Cage", "Contents/Resources/cage"]
+    .map((file) => path.join(bundle, file))
+    .filter((file) => existsSync(file));
+  if (!files.length) return false;
   try {
-    return execFileSync("/usr/sbin/lsof", ["-t", ...files], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== "";
+    // Only an executable mapping means the App runs; indexers and virtiofs
+    // shares may hold ordinary read-only descriptors on the same files.
+    return execFileSync("/usr/sbin/lsof", ["-n", "-P", "-a", "-d", "txt", "-t", "--", ...files], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== "";
   } catch (error) {
     if (String(error.stdout || "").trim()) return true;
     if (error.status === 1) return false;
@@ -40,7 +46,7 @@ function intact(bundle) {
   } catch { return false; }
 }
 
-export async function cleanupApps({ keep, roots, onInUse = () => {}, onModified = () => {} }) {
+export async function cleanupApps({ keep, roots, onInUse = () => {}, onModified = () => {}, onUnreadable = () => {} }) {
   if (!keep.length)
     throw new Error("At least one verified Cage.app must be kept.");
   const retained = new Set();
@@ -49,7 +55,10 @@ export async function cleanupApps({ keep, roots, onInUse = () => {}, onModified 
     retained.add(await realpath(bundle));
   }
   const removed = [];
+  const visited = new Set();
   async function visit(directory) {
+    // This directory can hold another build's candidate or a recoverable backup.
+    if (path.basename(directory).startsWith(".Cage-publish.")) return;
     let stat;
     try {
       stat = await lstat(directory);
@@ -59,14 +68,15 @@ export async function cleanupApps({ keep, roots, onInUse = () => {}, onModified 
     }
     if (!stat.isDirectory() || stat.isSymbolicLink()) return;
     const canonical = await realpath(directory);
-    if (retained.has(canonical)) return;
+    if (retained.has(canonical) || visited.has(canonical)) return;
+    visited.add(canonical);
     if (directory.endsWith(".app")) {
       if (isCage(directory)) {
         if (!intact(directory)) {
           onModified(directory);
           return;
         }
-        if (inUse(directory)) {
+        if (inUse(canonical)) {
           onInUse(directory);
           return;
         }
@@ -75,17 +85,23 @@ export async function cleanupApps({ keep, roots, onInUse = () => {}, onModified 
       }
       return;
     }
-    for (const entry of await readdir(directory))
-      await visit(path.join(directory, entry));
+    let entries;
+    try {
+      entries = await readdir(directory);
+    } catch (error) {
+      // Cleanup is best effort: other software may leave private directories
+      // under shared roots such as /Applications.
+      if (!["EACCES", "EPERM", "ENOENT"].includes(error.code)) throw error;
+      onUnreadable(directory);
+      return;
+    }
+    for (const entry of entries) await visit(path.join(directory, entry));
   }
   for (const root of roots) await visit(path.resolve(root));
   return removed;
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
-) {
+if (isMainModule(import.meta.url)) {
   const keep = [],
     roots = [];
   for (let i = 2; i < process.argv.length; i += 2) {
@@ -102,6 +118,7 @@ if (
     keep, roots,
     onInUse: (bundle) => console.error(`Old Cage App is still running; quit it and rerun cleanup: ${bundle}`),
     onModified: (bundle) => console.error(`旧应用包含修改内容或无法验证完整性，文件已保留：${bundle}`),
+    onUnreadable: (directory) => console.error(`Skipped unreadable directory: ${directory}`),
   }))
     console.log(`Removed old App: ${bundle}`);
 }

@@ -10,7 +10,6 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const Repository = "Lee-xeo/Claude-Cage"
 const ReleasesURL = "https://api.github.com/repos/" + Repository + "/releases?per_page=100"
 
 // Releases must stay below the limit of every published App that still updates
@@ -31,18 +30,21 @@ type Release struct {
 	Assets     []Asset `json:"assets"`
 }
 type Candidate struct {
-	Version   string `json:"version"`
-	Archive   Asset  `json:"archive"`
-	Checksums Asset  `json:"checksums"`
+	ManualOnly bool   `json:"manualOnly,omitempty"`
+	Version    string `json:"version"`
+	Archive    Asset  `json:"archive"`
+	Checksums  Asset  `json:"checksums"`
 }
 
 func archiveName(version, goos, goarch string) (string, error) {
 	switch {
 	case goos == "darwin" && goarch == "arm64":
 		return "Cage-" + version + "-macos-arm64.dmg", nil
+	case goos == "darwin" && goarch == "amd64":
+		return "Cage-" + version + "-macos-amd64.dmg", nil
 	case goos == "windows" && goarch == "amd64":
 		return "Cage-" + version + "-windows-amd64-setup.exe", nil
-	// Linux only learns that a newer package exists; the system installs it.
+	// Linux uses the Debian package manager to install this asset.
 	case goos == "linux" && goarch == "amd64":
 		return "Cage-" + version + "-linux-amd64.deb", nil
 	case goos == "android" && goarch == "arm64":
@@ -75,6 +77,8 @@ func Select(releases []Release, current, goos, goarch string) (*Candidate, error
 		}
 		c := Candidate{Version: v}
 		name, _ := archiveName(v, goos, goarch)
+		var manual Asset
+		manualName := strings.TrimSuffix(name, ".exe") + "-unsigned.exe"
 		for _, a := range r.Assets {
 			if a.State != "uploaded" {
 				continue
@@ -82,9 +86,17 @@ func Select(releases []Release, current, goos, goarch string) (*Candidate, error
 			if a.Name == name && a.Size > 0 && a.Size <= MaxArchive {
 				c.Archive = a
 			}
+			if goos == "windows" && a.Name == manualName && a.Size > 0 && a.Size <= MaxArchive {
+				manual = a
+			}
 			if a.Name == "SHA256SUMS" && a.Size > 0 && a.Size <= 64<<10 {
 				c.Checksums = a
 			}
+		}
+		if c.Archive.URL == "" && manual.URL != "" {
+			c.Archive = manual
+			c.ManualOnly = true
+			name = manualName
 		}
 		if c.Archive.URL == "" {
 			continue

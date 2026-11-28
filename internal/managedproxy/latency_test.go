@@ -2,6 +2,7 @@ package managedproxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,12 +13,32 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sylvinus/agent-vm/internal/host"
 	"go.yaml.in/yaml/v3"
 )
+
+// The transport fixtures exercise the bundled core against an in-process HTTP
+// server. Apply this replacement only to the isolated test process, after the
+// production importer and lifecycle checks have accepted the remote node.
+func attachLocalTestServer(t *testing.T, ctx context.Context, profile string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(Dir(profile), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const server = "server: upstream.example.test"
+	if strings.Count(string(raw), server) != 1 {
+		t.Fatal("expected one upstream fixture")
+	}
+	payload := strings.Replace(string(raw), server, "server: 127.0.0.1", 1)
+	if err := API(ctx, profile, "PUT", "/configs", map[string]string{"payload": payload}, nil); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // This runs the bundled core against local servers. A slow CONNECT handshake
 // must affect elapsed time without inflating the displayed request latency.
@@ -70,7 +91,7 @@ func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
 	}
 	address := strings.TrimPrefix(upstream.URL, "http://")
 	_, port, _ := net.SplitHostPort(address)
-	if err := s.Import("local", "", []byte("proxies: [{name: local, type: http, server: 127.0.0.1, port: "+port+"}]"), "local", 0, ""); err != nil {
+	if err := s.Import("local", "", []byte("proxies: [{name: local, type: http, server: upstream.example.test, port: "+port+"}]"), "local", 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	s.Selected, s.Port = s.Sources[0].Nodes[0].ID, 0
@@ -127,6 +148,7 @@ func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
 		case <-ticker.C:
 		}
 	}
+	attachLocalTestServer(t, ctx, profile)
 	var result struct {
 		Delay int `json:"delay"`
 	}
@@ -153,5 +175,28 @@ func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
 	}
 	if Running(ctx, profile, s) {
 		t.Fatal("core using the old latency metric was accepted for reuse")
+	}
+}
+
+func TestDelayErrorKeepsCoreFailureClass(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&coreError{stage: "api.http-404", status: 404}, "节点未载入核心"},
+		{&coreError{stage: "api.http-504", status: 504}, "测速超时"},
+		{&coreError{stage: "api.http-408", status: 408}, "测速超时"},
+		{&coreError{stage: "api.http-503", status: 503}, "连接节点或上游代理时出错"},
+		{&coreError{stage: "api.http-500", status: 500}, "HTTP 500"},
+		{&coreError{stage: "api.transport", err: syscall.ECONNREFUSED}, "代理核心未运行"},
+		{&coreError{stage: "api.decode", err: errors.New("bad json")}, "api/decode"},
+	} {
+		got := DelayError(tc.err).Error()
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("DelayError(%v) = %q, want %q", tc.err, got, tc.want)
+		}
+		if tc.want != "节点未载入核心" && strings.Contains(got, "请先应用节点以载入当前列表") {
+			t.Errorf("a loaded node failure still blamed loading: %q", got)
+		}
 	}
 }

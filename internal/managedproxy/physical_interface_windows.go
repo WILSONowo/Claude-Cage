@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -14,75 +13,35 @@ import (
 
 const windowsHardwareInterface = 1 << 0 // MIB_IF_ROW2.InterfaceAndOperStatusFlags.HardwareInterface
 
-var (
-	ipHelper              = windows.NewLazySystemDLL("iphlpapi.dll")
-	getIPForwardTable2    = ipHelper.NewProc("GetIpForwardTable2")
-	freeIPHelperTable     = ipHelper.NewProc("FreeMibTable")
-	errNoWindowsInterface = errors.New("未找到可用的物理 IPv4 网卡。请连接以太网或 Wi-Fi；仅有虚拟网卡的 Windows 虚拟机和云主机暂不可用。Cage 外网保持关闭")
-)
-
-// The route table is allocated by IP Helper. RawSockaddrInet6 is the
-// size and alignment of the Windows SOCKADDR_INET union.
-type windowsIPForwardRow2 struct {
-	InterfaceLuid  uint64
-	InterfaceIndex uint32
-	Destination    windows.RawSockaddrInet6
-	PrefixLength   uint8
-	_              [3]byte
-	NextHop        windows.RawSockaddrInet6
-	SitePrefixLen  uint8
-	_              [3]byte
-	ValidLifetime  uint32
-	PreferredLife  uint32
-	Metric         uint32
-	Protocol       uint32
-	Loopback       uint8
-	AutoConfigure  uint8
-	Publish        uint8
-	Immortal       uint8
-	Age            uint32
-	Origin         uint32
-}
-
-type windowsIPForwardTable2 struct {
-	Count uint32
-	_     uint32
-	Rows  [1]windowsIPForwardRow2
-}
-
-type windowsPhysicalAdapter struct {
-	name   string
-	metric uint32
-}
+var errNoWindowsInterface = errors.New("未找到可用的物理 IPv4 网卡。请连接以太网或 Wi-Fi；仅有虚拟网卡的 Windows 虚拟机和云主机暂不可用。Cage 外网保持关闭")
 
 func windowsPhysicalInterface(ctx context.Context) (string, error) {
+	// IP Helper calls are synchronous. Check the deadline between calls and
+	// reject late results when a call returns.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
 	adapters, err := windowsPhysicalAdapters(ctx)
 	if err != nil {
 		return "", fmt.Errorf("无法读取 Windows 物理网卡信息；Cage 外网保持关闭: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("Windows 物理网卡查询超时；Cage 外网保持关闭: %w", err)
+	}
 	if len(adapters) == 0 {
 		return "", errNoWindowsInterface
 	}
-	var table *windowsIPForwardTable2
-	code, _, _ := getIPForwardTable2.Call(windows.AF_INET, uintptr(unsafe.Pointer(&table)))
-	if code != 0 {
-		return "", fmt.Errorf("无法读取 Windows IPv4 路由；Cage 外网保持关闭: %w", syscall.Errno(code))
+	var table *windows.MibIpForwardTable2
+	if err := windows.GetIpForwardTable2(windows.AF_INET, &table); err != nil {
+		return "", fmt.Errorf("无法读取 Windows IPv4 路由；Cage 外网保持关闭: %w", err)
 	}
 	if table == nil {
 		return "", errNoWindowsInterface
 	}
-	defer freeIPHelperTable.Call(uintptr(unsafe.Pointer(table)))
-
+	defer windows.FreeMibTable(unsafe.Pointer(table))
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", fmt.Errorf("Windows IPv4 路由查询超时；Cage 外网保持关闭: %w", err)
 	}
-	rows := unsafe.Slice(&table.Rows[0], int(table.Count))
-	name := selectWindowsPhysicalInterface(adapters, rows)
+	name := selectWindowsPhysicalInterface(adapters, table.Rows())
 	if name == "" {
 		return "", errNoWindowsInterface
 	}
@@ -100,7 +59,9 @@ func windowsPhysicalAdapters(ctx context.Context) (map[uint32]windowsPhysicalAda
 		}
 		buffer = make([]byte, size)
 		first = (*windows.IpAdapterAddresses)(unsafe.Pointer(&buffer[0]))
-		err := windows.GetAdaptersAddresses(windows.AF_INET, flags, 0, first, &size)
+		// AF_UNSPEC also lists hardware adapters whose IPv4 binding moved to a
+		// Hyper-V external switch; IPv4 eligibility is checked per adapter.
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, flags, 0, first, &size)
 		if errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) && size > uint32(len(buffer)) && attempts < 3 {
 			continue
 		}
@@ -113,31 +74,39 @@ func windowsPhysicalAdapters(ctx context.Context) (map[uint32]windowsPhysicalAda
 		break
 	}
 
-	adapters := make(map[uint32]windowsPhysicalAdapter)
+	var list []windowsAdapterInfo
 	for adapter := first; adapter != nil; adapter = adapter.Next {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if adapter.IfIndex == 0 || adapter.OperStatus != windows.IfOperStatusUp || !hasPreferredWindowsIPv4(adapter.FirstUnicastAddress) {
+		if adapter.IfIndex == 0 || adapter.OperStatus != windows.IfOperStatusUp {
 			continue
 		}
 		row := windows.MibIfRow2{InterfaceIndex: adapter.IfIndex}
 		// WithoutStatistics avoids asking the driver for counters that we do not need.
 		if err := windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &row); err != nil ||
-			row.InterfaceAndOperStatusFlags&windowsHardwareInterface == 0 ||
 			row.OperStatus != windows.IfOperStatusUp {
 			continue
 		}
-		if adapter.FriendlyName == nil {
-			continue
+		info := windowsAdapterInfo{
+			index:    adapter.IfIndex,
+			metric:   adapter.Ipv4Metric,
+			hardware: row.InterfaceAndOperStatusFlags&windowsHardwareInterface != 0,
+			ipv4:     hasPreferredWindowsIPv4(adapter.FirstUnicastAddress),
 		}
-		name := windows.UTF16PtrToString(adapter.FriendlyName)
-		if name != "" {
-			adapters[adapter.IfIndex] = windowsPhysicalAdapter{name: name, metric: adapter.Ipv4Metric}
+		if n := min(int(adapter.PhysicalAddressLength), len(adapter.PhysicalAddress)); n > 0 {
+			info.mac = append([]byte(nil), adapter.PhysicalAddress[:n]...)
 		}
+		if adapter.FriendlyName != nil {
+			info.name = windows.UTF16PtrToString(adapter.FriendlyName)
+		}
+		if adapter.Description != nil {
+			info.description = windows.UTF16PtrToString(adapter.Description)
+		}
+		list = append(list, info)
 	}
 	runtime.KeepAlive(buffer)
-	return adapters, nil
+	return windowsUplinkAdapters(list), nil
 }
 
 func hasPreferredWindowsIPv4(first *windows.IpAdapterUnicastAddress) bool {
@@ -153,13 +122,13 @@ func hasPreferredWindowsIPv4(first *windows.IpAdapterUnicastAddress) bool {
 	return false
 }
 
-func selectWindowsPhysicalInterface(adapters map[uint32]windowsPhysicalAdapter, routes []windowsIPForwardRow2) string {
+func selectWindowsPhysicalInterface(adapters map[uint32]windowsPhysicalAdapter, routes []windows.MibIpForwardRow2) string {
 	var bestName string
 	var bestMetric uint64
 	var bestIndex uint32
 	for _, route := range routes {
 		adapter, ok := adapters[route.InterfaceIndex]
-		if !ok || route.Destination.Family != windows.AF_INET || route.PrefixLength != 0 ||
+		if !ok || route.DestinationPrefix.Prefix.Family != windows.AF_INET || route.DestinationPrefix.PrefixLength != 0 ||
 			route.NextHop.Family != windows.AF_INET || route.Loopback != 0 {
 			continue
 		}

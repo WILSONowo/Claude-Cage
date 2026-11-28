@@ -18,6 +18,8 @@
     <Compile Include="../windows/NativeHelperLifetime.cs" Link="NativeHelperLifetime.cs" />
     <EmbeddedResource Include="../windows/MainWindow.cs" LogicalName="Cage.MainWindow.Source.cs" />
     <Compile Include="../windows/UpdateRecovery.cs" Link="UpdateRecovery.cs" />
+    <Compile Include="../windows/CliUpdatePipe.cs" Link="CliUpdatePipe.cs" />
+    <Compile Include="../windows/CliUpdate.cs" Link="CliUpdate.cs" />
     <Compile Include="../windows/AppUpdater.cs" Link="AppUpdater.cs" />
     <Compile Include="../windows/UpdateInstaller.cs" Link="UpdateInstaller.cs" />
     <Compile Include="../windows/Authenticode.cs" Link="Authenticode.cs" />
@@ -25,8 +27,12 @@
   </ItemGroup>
   <ItemGroup Condition="'$(WindowsNativeInputTests)' == 'true'">
     <Compile Include="../windows/NativeInput.cs" Link="NativeInput.cs" />
+    <Compile Include="../windows/SharedClipboard.cs" Link="SharedClipboard.cs" />
+    <Compile Include="../windows/TrayMenu.cs" Link="TrayMenu.cs" />
+    <Compile Include="../windows/WindowChrome.cs" Link="WindowChrome.cs" />
   </ItemGroup>
   <ItemGroup Condition="'$(WindowsNativeInputTests)' != 'true'">
     <Compile Remove="NativeInputTests.cs" />
+    <Compile Remove="TrayMenuTests.cs" />
   </ItemGroup>
 </Project>

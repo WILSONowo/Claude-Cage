@@ -18,24 +18,34 @@ import (
 	"unicode/utf8"
 )
 
+var errNoClaudeAllocation = errors.New("暂无可分配的 Claude 账号。请在账号面板检查登录、参与状态和额度重置时间")
+var errClaudeNeedsLogin = errors.New("所选 Claude 账号需要重新登录")
+
 // A profile ID selects a guest CLI configuration directory. Only public status
 // fields enter this registry; the official CLI owns authentication in the VM.
 type claudeAccount struct {
-	ID             string       `json:"id"`
-	Label          string       `json:"label"`
-	Source         string       `json:"source"`
-	ProfileID      string       `json:"profile_id,omitempty"`
-	Enabled        bool         `json:"enabled"`
-	Status         string       `json:"status"`
-	Email          string       `json:"email,omitempty"`
-	Organization   string       `json:"organization,omitempty"`
-	Plan           string       `json:"plan,omitempty"`
-	HandoffGroup   string       `json:"handoff_group,omitempty"`
-	Quota          *claudeQuota `json:"quota,omitempty"`
-	CheckedAt      int64        `json:"checked_at,omitempty"`
-	UsageStatus    string       `json:"usage_status,omitempty"`
-	UsageCheckedAt int64        `json:"usage_checked_at,omitempty"`
-	UsageChecking  bool         `json:"usage_checking,omitempty"`
+	DesktopInstanceID       string       `json:"desktop_instance_id,omitempty"`
+	DesktopStatus           string       `json:"desktop_status,omitempty"`
+	CodeUnlinked            bool         `json:"code_unlinked,omitempty"`
+	ProxyNodeID             string       `json:"proxy_node_id,omitempty"`
+	DesktopDedicatedNetwork bool         `json:"desktop_dedicated_network,omitempty"`
+	Number                  uint32       `json:"number"`
+	ID                      string       `json:"id"`
+	Name                    string       `json:"name"`
+	Label                   string       `json:"label"`
+	Source                  string       `json:"source"`
+	ProfileID               string       `json:"profile_id,omitempty"`
+	Enabled                 bool         `json:"enabled"`
+	Status                  string       `json:"status"`
+	Email                   string       `json:"email,omitempty"`
+	Organization            string       `json:"organization,omitempty"`
+	Plan                    string       `json:"plan,omitempty"`
+	HandoffGroup            string       `json:"handoff_group,omitempty"`
+	Quota                   *claudeQuota `json:"quota,omitempty"`
+	CheckedAt               int64        `json:"checked_at,omitempty"`
+	UsageStatus             string       `json:"usage_status,omitempty"`
+	UsageCheckedAt          int64        `json:"usage_checked_at,omitempty"`
+	UsageChecking           bool         `json:"usage_checking,omitempty"`
 }
 
 type claudeQuota struct {
@@ -61,9 +71,16 @@ type claudeGuestSnapshot struct {
 }
 
 type claudeAccountList struct {
-	Accounts     []claudeAccount  `json:"accounts"`
-	PendingLogin string           `json:"pending_login,omitempty"`
-	Scheduling   claudeScheduling `json:"scheduling"`
+	DefaultDesktopRemoved bool              `json:"default_desktop_removed,omitempty"`
+	PendingDesktop        string            `json:"pending_desktop,omitempty"`
+	DesktopRedirects      map[string]string `json:"desktop_redirects,omitempty"`
+	DesktopLabels         map[string]string `json:"desktop_labels,omitempty"`
+	DismissedDefaults     []string          `json:"dismissed_defaults,omitempty"`
+	PendingProxyNode      string            `json:"pending_proxy_node,omitempty"`
+	LastNumber            uint32            `json:"last_number,omitempty"`
+	Accounts              []claudeAccount   `json:"accounts"`
+	PendingLogin          string            `json:"pending_login,omitempty"`
+	Scheduling            claudeScheduling  `json:"scheduling"`
 }
 
 type claudeScheduling struct {
@@ -86,23 +103,27 @@ func (p claudeScheduling) valid() bool {
 }
 
 type claudeAccountManager struct {
-	usageProbe     func(context.Context, string, string) (claudeGuestSnapshot, error)
-	usageActive    map[string]*claudeUsageCall
-	panelRunning   bool
-	panelUntil     time.Time
-	detectedUsage  map[string]*claudeAccount
-	defaultGate    chan struct{}
-	loginNotice    string
-	defaultChecked time.Time
-	defaultReading claudeGuestSnapshot
-	defaultError   error
-	probe          func(context.Context, string) (claudeGuestSnapshot, error)
-	recoverLogin   func(context.Context, string, string, string) (claudeGuestSnapshot, error)
-	mu             sync.Mutex
-	lastPick       string
-	recent         map[string]claudeProjectPick
-	refreshing     map[string]*claudeRefresh
-	attempted      map[string]time.Time
+	usageProbe      func(context.Context, string, string) (claudeGuestSnapshot, error)
+	usageActive     map[string]*claudeUsageCall
+	panelRunning    bool
+	panelUntil      time.Time
+	defaultGate     chan struct{}
+	loginNotice     string
+	defaultChecked  time.Time
+	defaultReading  claudeGuestSnapshot
+	defaultError    error
+	probe           func(context.Context, string) (claudeGuestSnapshot, error)
+	recoverLogin    func(context.Context, string, string, string) (claudeGuestSnapshot, error)
+	mu              sync.Mutex
+	lastPick        string
+	recent          map[string]claudeProjectPick
+	refreshing      map[string]*claudeRefresh
+	attempted       map[string]time.Time
+	noticeProbe     func(context.Context, []string) (map[string][]claudeAccountNotice, error)
+	notices         map[string][]claudeAccountNotice
+	noticesKey      string
+	noticesAt       time.Time
+	noticesFetching bool
 }
 
 type claudeRefresh struct {
@@ -115,6 +136,24 @@ const claudeQuotaFresh = 15 * time.Minute
 func validClaudeID(id string) bool {
 	_, err := hex.DecodeString(id)
 	return len(id) == 24 && err == nil && strings.ToLower(id) == id
+}
+
+func validClaudeSubject(subject string) bool {
+	return len(subject) == 64 && strings.Trim(subject, "0123456789abcdef") == ""
+}
+
+func (list *claudeAccountList) dismissDefault(subject string) {
+	if !validClaudeSubject(subject) || slices.Contains(list.DismissedDefaults, subject) {
+		return
+	}
+	list.DismissedDefaults = append(list.DismissedDefaults, subject)
+}
+
+func (list *claudeAccountList) undismissDefault(subject string) {
+	if subject == "" || len(list.DismissedDefaults) == 0 {
+		return
+	}
+	list.DismissedDefaults = slices.DeleteFunc(list.DismissedDefaults, func(item string) bool { return item == subject })
 }
 
 func (s *Server) loadClaudeAccounts() (claudeAccountList, error) {
@@ -137,8 +176,14 @@ func (s *Server) loadClaudeAccounts() (claudeAccountList, error) {
 		if a.Source == "" {
 			a.Source = "managed"
 		}
-		if !validClaudeID(a.ID) || ids[a.ID] || a.Source != "managed" && a.Source != "default" || a.Source == "default" && (a.Email == "" || a.ProfileID != "") || a.ProfileID != "" && !validClaudeID(a.ProfileID) || len(a.HandoffGroup) > 64 {
+		if a.ProxyNodeID != "" && !validClaudeID(a.ProxyNodeID) || !validClaudeID(a.ID) || ids[a.ID] || a.Source != "managed" && a.Source != "default" || a.Source == "default" && (a.Email == "" || a.ProfileID != "") || a.ProfileID != "" && !validClaudeID(a.ProfileID) || len(a.HandoffGroup) > 64 {
 			return list, errors.New("Claude 账号文件含无效或重复的记录，请从备份恢复")
+		}
+		// Older quota probes could mark a Desktop-only identity as changed.
+		// Keep any historical readings, but discard the unbound probe status.
+		if a.CodeUnlinked {
+			a.Status = "signed_out"
+			a.UsageStatus, a.UsageCheckedAt = "", 0
 		}
 		ids[a.ID] = true
 		if a.Source == "managed" {
@@ -151,13 +196,51 @@ func (s *Server) loadClaudeAccounts() (claudeAccountList, error) {
 	if list.PendingLogin != "" && (!validClaudeID(list.PendingLogin) || ids[list.PendingLogin] || profiles[list.PendingLogin]) {
 		return list, errors.New("Claude 登录记录损坏，请恢复备份")
 	}
-	return list, nil
+	for _, subject := range list.DismissedDefaults {
+		if !validClaudeSubject(subject) {
+			return list, errors.New("Claude 账号文件含无效的已移除记录，请从备份恢复")
+		}
+	}
+	if err := list.validateDesktopBindings(); err != nil {
+		return list, err
+	}
+	// Assign legacy records in their saved order before a caller can reorder them.
+	err = list.prepareCLIAccounts()
+	return list, err
+}
+
+func (list *claudeAccountList) assignNumbers() error {
+	seen := make(map[uint32]bool, len(list.Accounts))
+	for _, account := range list.Accounts {
+		if account.Number == 0 {
+			continue
+		}
+		if seen[account.Number] {
+			return errors.New("Claude 账号编号重复，请检查配置文件")
+		}
+		seen[account.Number] = true
+		list.LastNumber = max(list.LastNumber, account.Number)
+	}
+	for i := range list.Accounts {
+		if list.Accounts[i].Number == 0 {
+			if list.LastNumber == math.MaxUint32 {
+				return errors.New("Claude 账号编号已用尽")
+			}
+			list.LastNumber++
+			list.Accounts[i].Number = list.LastNumber
+		}
+	}
+	return nil
 }
 
 func (s *Server) saveClaudeAccounts(list claudeAccountList) error {
+	if err := list.prepareCLIAccounts(); err != nil {
+		return err
+	}
 	if err := writePrivate(filepath.Join(s.profile, "claude-accounts.json"), list); err != nil {
 		return errors.New("Claude 账号设置未保存，请检查配置目录权限和磁盘空间")
 	}
+	s.desktopCatalogRevision.Add(1)
 	return nil
 }
 
@@ -184,6 +267,10 @@ func validClaudeLabel(label string) bool {
 	return label != "" && utf8.RuneCountInString(label) <= 64 && strings.IndexFunc(label, unicode.IsControl) < 0
 }
 
+func validDesktopLabel(label string) bool {
+	return label != "" && utf8.ValidString(label) && utf8.RuneCountInString(label) <= 100 && strings.IndexFunc(label, unicode.IsControl) < 0
+}
+
 func (list *claudeAccountList) change(input claudeAccountInput) error {
 	label := strings.TrimSpace(input.Label)
 	if input.Action != "update" {
@@ -193,22 +280,36 @@ func (list *claudeAccountList) change(input claudeAccountInput) error {
 	if a == nil {
 		return errors.New("未找到 Claude 账号，请刷新面板")
 	}
+	next := *a
 	if input.Label != "" {
 		if !validClaudeLabel(label) && (label == "" || label != a.Email) {
 			return errors.New("备注最多 64 个字符，不能含控制字符")
 		}
-		a.Label = label
+		next.Label = label
+	}
+	if input.DesktopDedicatedNetwork != nil {
+		if input.ProxyNodeID != nil || a.ProxyNodeID != "" {
+			return errors.New("请从账号出口选择代理节点或跟随环境出口")
+		}
+		next.DesktopDedicatedNetwork = *input.DesktopDedicatedNetwork
 	}
 	if input.Enabled != nil {
-		a.Enabled = *input.Enabled
+		next.Enabled = *input.Enabled
 	}
 	if input.HandoffGroup != nil {
 		group := strings.TrimSpace(*input.HandoffGroup)
 		if len(group) > 64 || strings.IndexFunc(group, unicode.IsControl) >= 0 {
 			return errors.New("接续分组最多 64 字节，不能含控制字符")
 		}
-		a.HandoffGroup = group
+		next.HandoffGroup = group
 	}
+	if input.Name != nil {
+		if err := list.renameCLIAccount(input.ID, *input.Name); err != nil {
+			return err
+		}
+		next.Name = a.Name
+	}
+	*a = next
 	return nil
 }
 
@@ -329,11 +430,22 @@ func (a claudeAccount) headroom(now time.Time) (float64, bool) {
 // must not replace Subject or GuestID by looking the record up again.
 type claudeSelection struct{ ID, GuestID, Subject string }
 
+func (list claudeAccountList) explicitCodeAccount(id string) (claudeSelection, error) {
+	a := list.find(id)
+	if a == nil || a.CodeUnlinked || a.Status != "ready" || !validClaudeID(a.ID) || !validClaudeGuestID(a.guestID()) {
+		return claudeSelection{}, errClaudeNeedsLogin
+	}
+	subject := (claudeGuestSnapshot{LoggedIn: true, Email: a.Email, Organization: a.Organization}).subject()
+	if subject == "" {
+		return claudeSelection{}, errClaudeNeedsLogin
+	}
+	// Participation controls automatic scheduling only. The official runner
+	// checks this subject again in the launch directory, including defaults.
+	return claudeSelection{ID: a.ID, GuestID: a.guestID(), Subject: subject}, nil
+}
+
 func (s *Server) selectClaudeAccount(requestedID string, login bool, workspace string) (claudeSelection, error) {
 	var empty claudeSelection
-	if !login && requestedID != "" && requestedID != "auto" {
-		return empty, errors.New("Claude 终端会自动分配账号")
-	}
 	m := &s.claudeAccounts
 	m.mu.Lock()
 	list, err := s.loadClaudeAccounts()
@@ -372,6 +484,9 @@ func (s *Server) selectClaudeAccount(requestedID string, login bool, workspace s
 		}
 		return claudeSelection{ID: requestedID, GuestID: guestID}, nil
 	}
+	if requestedID != "" && requestedID != "auto" {
+		return list.explicitCodeAccount(requestedID)
+	}
 	if len(list.Accounts) == 0 {
 		return empty, nil
 	}
@@ -393,12 +508,6 @@ func (s *Server) readClaudeGuestQuotas(ctx context.Context, ids []string) (map[s
 	// server-controlled deadline; keep completed chunks when a later one fails.
 	readings := make(map[string]claudeGuestQuota)
 	for chunk := range slices.Chunk(ids, 96) {
-		if s.windowsGuest != nil {
-			if err := s.windowsCLIRequest(ctx, map[string]any{"action": "account", "mode": "quotas", "ids": chunk}, &readings); err != nil {
-				return readings, err
-			}
-			continue
-		}
 		data, err := s.guest(ctx, "exec /usr/local/bin/cage-claude-account quotas "+strings.Join(chunk, " "))
 		if err != nil {
 			return readings, err
@@ -466,7 +575,7 @@ func (s *Server) allocateClaudeAccount(previous claudeAccountList, workspace str
 			return empty, err
 		}
 	}
-	active := s.mobileCLI.activeAccounts()
+	active := s.activeAccountRuns()
 	logins := make(map[string]bool)
 	for _, session := range s.terminals.snapshot() {
 		if session["closed"] == true {
@@ -493,7 +602,7 @@ func (s *Server) allocateClaudeAccount(previous claudeAccountList, workspace str
 	}
 	selected := pickClaudeAccount(list, active, logins, m.lastPick, preferred, now)
 	if selected == "" {
-		return empty, errors.New("暂无可分配的 Claude 账号。请在账号面板检查登录、参与状态和额度重置时间")
+		return empty, errNoClaudeAllocation
 	}
 	a := list.find(selected)
 	return claudeSelection{ID: selected, GuestID: a.guestID(), Subject: claudeIdentityHash(a.Email, a.Organization)}, nil

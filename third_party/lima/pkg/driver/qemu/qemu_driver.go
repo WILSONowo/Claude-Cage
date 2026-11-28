@@ -56,6 +56,7 @@ type LimaQemuDriver struct {
 
 	qCmd    *exec.Cmd
 	qWaitCh chan error
+	qDone   chan struct{}
 
 	vhostCmds []*exec.Cmd
 
@@ -82,11 +83,11 @@ type usernetSockets struct {
 }
 
 func newUsernetSockets(inst *limatype.Instance) (*usernetSockets, error) {
-	endpoint, err := usernet.SockWithDirectory(inst.Dir, "", usernet.EndpointSock)
+	endpoint, err := usernet.SockWithDirectory(socketDir(inst.Dir), "", usernet.EndpointSock)
 	if err != nil {
 		return nil, err
 	}
-	qemu, err := usernet.SockWithDirectory(inst.Dir, "", usernet.QEMUSock)
+	qemu, err := usernet.SockWithDirectory(socketDir(inst.Dir), "", usernet.QEMUSock)
 	if err != nil {
 		return nil, err
 	}
@@ -217,6 +218,11 @@ func validateConfig(cfg *limatype.LimaYAML) error {
 	var qemuOpts limatype.QEMUOpts
 	if err := limayaml.Convert(cfg.VMOpts[limatype.QEMU], &qemuOpts, "vmOpts.qemu"); err != nil {
 		return err
+	}
+	if qemuOpts.MacOS != nil {
+		if err := validateMacOSConfig(cfg, qemuOpts.MacOS); err != nil {
+			return err
+		}
 	}
 	if qemuOpts.MinimumVersion != nil {
 		if _, err := semver.NewVersion(*qemuOpts.MinimumVersion); err != nil {
@@ -377,6 +383,26 @@ func fillConfig(cfg *limatype.LimaYAML, instDir string) error {
 }
 
 func (l *LimaQemuDriver) BootScripts(_ context.Context) (map[string][]byte, error) {
+	var opts limatype.QEMUOpts
+	if err := limayaml.Convert(l.Instance.Config.VMOpts[limatype.QEMU], &opts, "vmOpts.qemu"); err != nil {
+		return nil, err
+	}
+	if opts.MacOS != nil && opts.MacOS.Installer {
+		files := map[string][]byte{}
+		for _, name := range []string{"cage-intel-install.sh", "cage-intel-install.json", "cage-bootstrap.pkg", "cage-installer-app.tar.gz", "cage-guest-check"} {
+			path := filepath.Join(l.Instance.Dir, name)
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() > 256<<20 {
+				return nil, fmt.Errorf("invalid Intel macOS boot resource: %s", name)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return nil, err
+			}
+			files["boot.Cage/"+name] = data
+		}
+		return files, nil
+	}
 	return nil, nil
 }
 
@@ -556,6 +582,7 @@ func (l *LimaQemuDriver) Start(ctx context.Context) (chan error, error) {
 		return nil, qemuExecutionError(err)
 	}
 	l.qCmd = qCmd
+	l.qDone = make(chan struct{})
 	l.vhostCmds = vhostCmds
 	l.qWaitCh = watchQEMU(func() error { return qemuExecutionError(qCmd.Wait()) }, func() error {
 		client := l.usernetClient
@@ -567,6 +594,7 @@ func (l *LimaQemuDriver) Start(ctx context.Context) (chan error, error) {
 		}
 		return nil
 	}, func() {
+		close(l.qDone)
 		cancel()
 		if l.usernetStop != nil {
 			l.usernetStop()
@@ -700,7 +728,7 @@ func checkBinarySignature(ctx context.Context, vmArch string) error {
 // sendEnter sends a Return (Enter) key to QEMU through QMP.
 // This method is for proceeding UEFI boot forcefully.
 func (l *LimaQemuDriver) sendEnter() error {
-	qmpSockPath := filepath.Join(l.Instance.Dir, filenames.QMPSock)
+	qmpSockPath := filepath.Join(socketDir(l.Instance.Dir), filenames.QMPSock)
 	err := waitFileExists(qmpSockPath, 30*time.Second)
 	if err != nil {
 		return err
@@ -733,7 +761,7 @@ func (l *LimaQemuDriver) sendEnter() error {
 }
 
 func (l *LimaQemuDriver) changeVNCPassword(password string) error {
-	qmpSockPath := filepath.Join(l.Instance.Dir, filenames.QMPSock)
+	qmpSockPath := filepath.Join(socketDir(l.Instance.Dir), filenames.QMPSock)
 	err := waitFileExists(qmpSockPath, 30*time.Second)
 	if err != nil {
 		return err
@@ -755,7 +783,7 @@ func (l *LimaQemuDriver) changeVNCPassword(password string) error {
 }
 
 func (l *LimaQemuDriver) getVNCDisplayPort() (string, error) {
-	qmpSockPath := filepath.Join(l.Instance.Dir, filenames.QMPSock)
+	qmpSockPath := filepath.Join(socketDir(l.Instance.Dir), filenames.QMPSock)
 	qmpClient, err := qmp.NewSocketMonitor("unix", qmpSockPath, 5*time.Second)
 	if err != nil {
 		return "", err
@@ -843,7 +871,7 @@ func (l *LimaQemuDriver) shutdownQEMU(ctx context.Context, timeout time.Duration
 			logrus.Warnf("Failed to remove SSH binding for port %d", l.SSHLocalPort)
 		}
 	}
-	qmpSockPath := filepath.Join(l.Instance.Dir, filenames.QMPSock)
+	qmpSockPath := filepath.Join(socketDir(l.Instance.Dir), filenames.QMPSock)
 	qmpClient, err := qmp.NewSocketMonitor("unix", qmpSockPath, 5*time.Second)
 	if err != nil {
 		logrus.WithError(err).Warnf("failed to open the QMP socket %#q, forcibly killing QEMU", qmpSockPath)
@@ -951,7 +979,7 @@ func (l *LimaQemuDriver) ListSnapshots(ctx context.Context) (string, error) {
 
 func (l *LimaQemuDriver) GuestAgentConn(ctx context.Context) (net.Conn, string, error) {
 	var d net.Dialer
-	dialContext, err := d.DialContext(ctx, "unix", filepath.Join(l.Instance.Dir, filenames.GuestAgentSock))
+	dialContext, err := d.DialContext(ctx, "unix", filepath.Join(socketDir(l.Instance.Dir), filenames.GuestAgentSock))
 	return dialContext, "unix", err
 }
 
@@ -1028,7 +1056,7 @@ func (l *LimaQemuDriver) Info(_ context.Context) driver.Info {
 	info.Features = driver.DriverFeatures{
 		DynamicSSHAddress:     false,
 		SkipSocketForwarding:  false,
-		CanRunGUI:             false,
+		CanRunGUI:             l.canRunMacOSView(),
 		SupportedImageFormats: []string{string(qcow2.Type), string(rawImage.Type), string(vmdk.Type), string(vhdx.Type)}, // Not a comprehensive list of supported formats
 	}
 	return info
@@ -1050,8 +1078,31 @@ func (l *LimaQemuDriver) Delete(_ context.Context) error {
 	return nil
 }
 
-func (l *LimaQemuDriver) RunGUI(_ context.Context) error {
+// MacOSOffscreenView is provided by the embedding application's authenticated
+// login bridge. It never exposes a general-purpose QMP endpoint to the UI.
+var MacOSOffscreenView func(context.Context, string) error
+var OwnsMacOSOffscreenView func(string) bool
+
+func (l *LimaQemuDriver) RunGUI(ctx context.Context) error {
+	if l.canRunMacOSView() {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-l.qDone:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		return MacOSOffscreenView(ctx, l.Instance.Dir)
+	}
 	return nil
+}
+
+func (l *LimaQemuDriver) canRunMacOSView() bool {
+	return l.Instance != nil && l.Instance.Config != nil && l.Instance.Config.OS != nil &&
+		*l.Instance.Config.OS == limatype.DARWIN && MacOSOffscreenView != nil &&
+		OwnsMacOSOffscreenView != nil && OwnsMacOSOffscreenView(l.Instance.Dir)
 }
 
 func (l *LimaQemuDriver) Register(_ context.Context) error {
@@ -1083,7 +1134,7 @@ func (l *LimaQemuDriver) CaptureScreenshot(format string) ([]byte, error) {
 		return nil, fmt.Errorf("%w (set video.display to \"default\" or a VNC display to enable screenshots)", driver.ErrNoDisplay)
 	}
 
-	qmpSockPath := filepath.Join(l.Instance.Dir, filenames.QMPSock)
+	qmpSockPath := filepath.Join(socketDir(l.Instance.Dir), filenames.QMPSock)
 	err := waitFileExists(qmpSockPath, 30*time.Second)
 	if err != nil {
 		return nil, err

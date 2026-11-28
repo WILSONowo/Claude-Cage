@@ -80,14 +80,36 @@ func (s *Server) writeInitialization(r *http.Request, record initializationRecor
 
 const desktopOnboardingLease = 15 * time.Second
 
+// touchDesktopOnboarding renews the lease from the onboarding screen's polls.
+// After an agent releases it, polling alone does not reclaim it; only a
+// desktop setup action (claimDesktopOnboarding) does.
 func (s *Server) touchDesktopOnboarding() {
 	s.mu.Lock()
+	if !s.desktopOnboardingReleased {
+		s.desktopOnboardingUntil = time.Now().Add(desktopOnboardingLease)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) claimDesktopOnboarding() {
+	s.mu.Lock()
+	s.desktopOnboardingReleased = false
 	s.desktopOnboardingUntil = time.Now().Add(desktopOnboardingLease)
+	s.mu.Unlock()
+}
+
+// releaseDesktopOnboarding hands first-run setup to the agent without
+// quitting the window, which would also lock the account.
+func (s *Server) releaseDesktopOnboarding() {
+	s.mu.Lock()
+	s.desktopOnboardingReleased = true
+	s.desktopOnboardingUntil = time.Time{}
 	s.mu.Unlock()
 }
 
 func (s *Server) clearDesktopOnboarding() {
 	s.mu.Lock()
+	s.desktopOnboardingReleased = false
 	s.desktopOnboardingUntil = time.Time{}
 	s.mu.Unlock()
 }
@@ -114,11 +136,11 @@ type initializationRecord struct {
 }
 
 type initializationView struct {
-	DesktopActive bool `json:"desktop_active,omitempty"`
 	Required      bool `json:"required"`
 	Started       bool `json:"started"`
 	Tracked       bool `json:"tracked"`
 	Prepared      bool `json:"prepared"`
+	DesktopActive bool `json:"desktop_active,omitempty"`
 }
 
 func (s *Server) initializationState() (initializationView, error) {
@@ -131,12 +153,11 @@ func (s *Server) initializationState() (initializationView, error) {
 		if json.Unmarshal(data, &record) != nil || record.Version != 1 {
 			return initializationView{}, errors.New("初始化记录无法读取，请保留现有数据并导出诊断包")
 		}
-		pending, err := guestos.LoadInstallation(s.profile)
-		if err != nil {
+		if _, err := guestos.LoadInstallation(s.profile); err != nil {
 			return initializationView{}, err
 		}
-		unboundMac := pending != nil && pending.System == guestos.MacOS && s.macosGuest == nil
-		return initializationView{Required: !record.Completed || s.macSetupPending() || unboundMac, Started: record.Started || unboundMac, Tracked: true, Prepared: s.environmentPrepared()}, nil
+		required := !record.Completed
+		return initializationView{Required: required, Started: record.Started, Tracked: true, Prepared: s.environmentPrepared(), DesktopActive: required && s.desktopOnboardingLeaseActive()}, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return initializationView{}, err
@@ -147,16 +168,12 @@ func (s *Server) initializationState() (initializationView, error) {
 	if err != nil {
 		return initializationView{}, err
 	}
-	if s.macosGuest != nil || s.windowsGuest != nil {
-		return initializationView{Required: s.macSetupPending()}, nil
-	}
-	return initializationView{Required: pending != nil || !s.environmentPrepared(), Started: pending != nil}, nil
+	prepared := s.environmentPrepared()
+	required := pending != nil || !prepared
+	return initializationView{Required: required, Started: pending != nil, Prepared: prepared, DesktopActive: required && s.desktopOnboardingLeaseActive()}, nil
 }
 
 func (s *Server) finishInitialization(r *http.Request) error {
-	if s.macSetupPending() {
-		return errors.New("请先完成客机的系统权限确认")
-	}
 	s.mu.Lock()
 	ready, gate := s.ready, s.safety.Gate
 	s.mu.Unlock()
@@ -232,13 +249,29 @@ func (s *Server) initialization(w http.ResponseWriter, r *http.Request) {
 	case "begin":
 		if state.Required {
 			err = s.writeInitialization(r, initializationRecord{Version: 1, Started: state.Started})
+			if err == nil && requestInitiator(r) != jobInitiatorAgent {
+				s.claimDesktopOnboarding()
+			}
 		}
 	case "install":
 		if state.Required {
 			err = s.writeInitialization(r, initializationRecord{Version: 1, Started: true})
+			if err == nil && requestInitiator(r) != jobInitiatorAgent {
+				s.claimDesktopOnboarding()
+			}
+		}
+	case "release":
+		if state.Required {
+			err = s.writeInitialization(r, initializationRecord{Version: 1, Started: state.Started})
+			if err == nil {
+				s.releaseDesktopOnboarding()
+			}
 		}
 	case "complete":
 		err = s.finishInitialization(r)
+		if err == nil {
+			s.clearDesktopOnboarding()
+		}
 	default:
 		err = errors.New("未知的初始化操作")
 	}

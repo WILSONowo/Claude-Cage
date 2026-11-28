@@ -15,6 +15,7 @@ private var simulatorPreviewEnabled: Bool {
 struct ConnectedDevice: Identifiable {
     let id: String
     var name: String
+    let host: Host?
     let connection: CMConnection?
     let webView: WKWebView
 }
@@ -108,6 +109,8 @@ final class ConnectionModel: ObservableObject {
                     self.trusted = saved.host; self.pin = saved.host.pin; self.relay = saved.host.relay
                     self.imported = nil; self.invitation = nil; self.hasInvitation = false
                     self.hasSaved = true; self.needsTrust = false; self.verified = false
+                    let hostID = saved.host.relay + "|" + saved.host.pin
+                    if self.devices.contains(where: {$0.id == hostID}) {self.disconnectDevice(hostID)}
                     self.connect()
                 } catch { self.status = error.localizedDescription }
             }
@@ -128,7 +131,7 @@ final class ConnectionModel: ObservableObject {
         }
         do {
             if let record = imported {
-                guard record.host == host else { status = "输入内容与连接文件不一致，请核对。"; return }
+                guard record.host == host else { status = "填写内容与连接文件不一致，请重新核对。"; return }
                 try HostKeychain.write(record)
                 hasSaved = true
             } else if trusted != host {
@@ -137,17 +140,17 @@ final class ConnectionModel: ObservableObject {
         } catch { status = "无法安全保存主机，请解锁手机后重试。"; return }
         trusted = host; UserDefaults.standard.set(host.relay,forKey:"preferred-relay"); UserDefaults.standard.set(data, forKey: trustKey); verified = false
         imported = nil; needsTrust = false
-        status = hasSaved ? "已保存电脑，可重新连接。" : "已保存主机指纹。"
+        status = hasSaved ? "已保存这台电脑，可以重新连接。" : "已保存主机指纹。"
     }
     func loadInvitation(_ file: URL) {
         invitation = nil; imported = nil; needsTrust = false; hasInvitation = false; verified = false
         do {
             switch try ConnectionFile.load(file) {
             case .temporary(let room):
-                invitation = room; hasInvitation = true; status = "已导入临时邀请。"
+                invitation = room; hasInvitation = true; status = "已导入本次临时邀请。"
             case .persistent(let saved):
                 imported = saved; needsTrust = true; relay = saved.host.relay; pin = saved.host.pin
-                status = "请核对电脑上显示的指纹，再保存主机。"
+                status = "请与电脑上独立显示的指纹核对，再保存这台主机。"
             }
         } catch { status = "文件无效或临时邀请已过期，请重新导入。" }
     }
@@ -176,9 +179,9 @@ final class ConnectionModel: ObservableObject {
         }
         let item = invitation
 
-        guard item != nil || hasSaved else { status = "请导入连接文件或临时邀请。"; return }
-        if let item, (item.expiry ?? .distantPast) <= Date() { invitation = nil; hasInvitation = false; status = "邀请已过期，请重新连接或导入新邀请。"; return }
-        guard let directory = Bundle.main.url(forResource: "mobile-ui", withExtension: nil) else { status = "安装包缺少界面资源。"; return }
+        guard item != nil || hasSaved else { status = "请导入连接文件或有效的临时邀请。"; return }
+        if let item, (item.expiry ?? .distantPast) <= Date() { invitation = nil; hasInvitation = false; status = "临时邀请已过期，请重新连接或导入新邀请。"; return }
+        guard let directory = Bundle.main.url(forResource: "mobile-ui", withExtension: nil) else { status = "安装包缺少工作台资源。"; return }
         invitation = nil; hasInvitation = false; connecting = true; generation += 1
         let attempt = generation
         status = "正在验证电脑并连接…"
@@ -195,7 +198,12 @@ final class ConnectionModel: ObservableObject {
                 }
                 self.connecting = false
                 switch result {
-                case .success(let session): self.status = ""; self.addDevice(session, host: host)
+                case .success(let session):
+                    self.status = ""
+                    if self.didBackground {
+                        self.linkQueue.async { session.suspend() }
+                    }
+                    self.addDevice(session, host: host)
                 case .failure(let error): self.status = error.localizedDescription
                 }
             }
@@ -233,14 +241,11 @@ final class ConnectionModel: ObservableObject {
         config.userContentController.add(DeviceWebBridge(model: self, id: id, origin: connection.launchURL), name: "cageDevices")
         config.userContentController.addUserScript(WKUserScript(source: deviceScript(id), injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: .zero, configuration: config)
-        web.isOpaque = false
-        web.backgroundColor = .systemBackground
-        web.scrollView.backgroundColor = .systemBackground
         web.scrollView.contentInsetAdjustmentBehavior = .never
         web.navigationDelegate = delegate
         // WKWebView holds its navigation delegate weakly.
         navigationDelegates[id] = delegate
-        devices.append(ConnectedDevice(id: id, name: "已连接电脑", connection: connection, webView: web))
+        devices.append(ConnectedDevice(id: id, name: "已连接电脑", host: host, connection: connection, webView: web))
         selectDevice(id)
         var launch = connection.launchURL
         if openArchivedAfterConnect {
@@ -285,12 +290,104 @@ final class ConnectionModel: ObservableObject {
     }
     func disconnect() {if let id = selectedDeviceID {disconnectDevice(id)}}
     func reconnect() {disconnect(); connect()}
+    func reconnectSaved() {
+        if let host = trusted {
+            let id = host.relay + "|" + host.pin
+            if devices.contains(where: {$0.id == id}) {disconnectDevice(id)}
+        }
+        connect()
+    }
+    private var didBackground = false
+    private var lifecycleGeneration = 0
+    private func connectSavedHost(_ host: Host) {
+        guard !connecting,
+              let directory = Bundle.main.url(forResource: "mobile-ui", withExtension: nil) else {
+            status = "设备连接已失效，请重新连接。"; return
+        }
+        connecting = true; generation += 1
+        let attempt = generation
+        status = "正在恢复与电脑的连接…"
+        linkQueue.async {
+            let result = Result {
+                guard let saved = try HostKeychain.read(host: host), saved.host == host else { throw InputError.unavailable }
+                return try CMConnection.connectSaved(relay: host.relay, lookup: saved.lookup, pin: host.pin, assets: directory.path)
+            }
+            DispatchQueue.main.async {
+                guard attempt == self.generation else {
+                    if case .success(let old) = result { DispatchQueue.global().async { old.close() } }
+                    return
+                }
+                self.connecting = false
+                switch result {
+                case .success(let session):
+                    self.status = ""
+                    if self.didBackground {
+                        self.linkQueue.async { session.suspend() }
+                    }
+                    self.addDevice(session, host: host)
+                case .failure(let error): self.status = error.localizedDescription
+                }
+            }
+        }
+    }
+    func handleBackground() {
+        didBackground = true
+        lifecycleGeneration += 1
+        let connections = devices.compactMap(\.connection)
+        guard !connections.isEmpty else {return}
+        var taskID = UIBackgroundTaskIdentifier.invalid
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "CageMobile.suspend") {
+            if taskID != .invalid {
+                UIApplication.shared.endBackgroundTask(taskID)
+                taskID = .invalid
+            }
+        }
+        linkQueue.async {
+            for connection in connections {connection.suspend()}
+            DispatchQueue.main.async {
+                if taskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(taskID)
+                    taskID = .invalid
+                }
+            }
+        }
+    }
+    func handleForeground() {
+        guard didBackground else {return}
+        didBackground = false
+        lifecycleGeneration += 1
+        let lifecycle = lifecycleGeneration
+        let snapshot = devices
+        guard !snapshot.isEmpty else {return}
+        linkQueue.async {
+            for device in snapshot {
+                guard let connection = device.connection else {continue}
+                let ok = connection.resume()
+                DispatchQueue.main.async {
+                    guard self.lifecycleGeneration == lifecycle, !self.didBackground else {return}
+                    guard let current = self.devices.first(where: {$0.id == device.id}),
+                          current.connection === connection else {return}
+                    if ok {
+                        current.webView.evaluateJavaScript("window.dispatchEvent(new Event('online'))")
+                    } else {
+                        let wasSelected = (self.selectedDeviceID == device.id && self.showingWorkspace)
+                        self.disconnectDevice(device.id)
+                        if wasSelected, let host = device.host, (try? HostKeychain.read(host: host)) != nil {
+                            self.connectSavedHost(host)
+                        } else {
+                            self.status = "部分设备的连接已失效，请重新连接。"
+                        }
+                    }
+                }
+            }
+        }
+    }
     func startPreview() {
         #if targetEnvironment(simulator)
         for (id, name) in [("preview-mac", "我的电脑 · 模拟器预览"), ("preview-linux", "Linux 工作站 · 模拟器预览")] {
             if !devices.contains(where: {$0.id == id}) {
                 let preview = SimulatorWorkspacePreview.makeWebView(model: self, id: id)
-                devices.append(ConnectedDevice(id: id, name: name, connection: nil, webView: preview.web))
+                devices.append(ConnectedDevice(id: id, name: name, host: nil, connection: nil, webView: preview.web))
                 navigationDelegates[id] = preview.delegate
             }
         }
@@ -319,7 +416,7 @@ private struct Workspace: UIViewRepresentable {
 
 private enum CageStyle {
     static let paper = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark ? UIColor(white: 0.085, alpha: 1) : UIColor(white: 0.98, alpha: 1)
+        traits.userInterfaceStyle == .dark ? UIColor(white: 0.075, alpha: 1) : UIColor(red: 0.982, green: 0.978, blue: 0.967, alpha: 1)
     })
     static let ink = Color(uiColor: .label)
     static let inverse = Color(uiColor: .systemBackground)
@@ -337,19 +434,18 @@ private struct ActionLabel: View {
     let title: String
     let symbol: String
     var primary = true
-    var height: CGFloat = 48
+    var height: CGFloat = 52
     var body: some View {
         Label(title, systemImage: symbol)
             .font(.headline).frame(maxWidth: .infinity, minHeight: height)
             .foregroundStyle(primary ? CageStyle.inverse : CageStyle.ink)
             .background(primary ? CageStyle.ink : Color(uiColor: .secondarySystemFill),
-                        in: RoundedRectangle(cornerRadius: 6))
+                        in: RoundedRectangle(cornerRadius: 16))
             .contentShape(Rectangle())
     }
 }
 
 private struct QRScanner: UIViewControllerRepresentable {
-    let region: CGRect
     @Binding var hint: String
     let result: (String?) -> Void
     final class Delegate: NSObject, DataScannerViewControllerDelegate {
@@ -357,15 +453,27 @@ private struct QRScanner: UIViewControllerRepresentable {
         var hint: Binding<String>
         var finished = false
         init(_ result: @escaping (String?) -> Void, hint: Binding<String>) {self.result = result; self.hint = hint}
-        func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
+        private func handle(_ items: [RecognizedItem], in scanner: DataScannerViewController) {
+            guard !finished else {return}
+            var sawInvalidQR = false
             for case .barcode(let barcode) in items {
-                guard !finished, let code = barcode.payloadStringValue else {continue}
-                guard code.hasPrefix("CAGE1:"), code.utf8.count <= 4096 else {
-                    hint.wrappedValue = "请扫描电脑「设置 → 远程连接」中的 Cage 配对二维码"; continue
+                guard let code = barcode.payloadStringValue else {continue}
+                if code.hasPrefix("CAGE1:"), code.utf8.count <= 4096 {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    finished = true; scanner.stopScanning(); result(code); return
                 }
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-                finished = true; scanner.stopScanning(); result(code); return
+                sawInvalidQR = true
             }
+            let invalidHint = "请扫描电脑「设置 → 远程连接」中的 Cage 配对二维码"
+            if sawInvalidQR, hint.wrappedValue != invalidHint {
+                hint.wrappedValue = invalidHint
+            }
+        }
+        func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
+            handle(allItems, in: scanner)
+        }
+        func dataScanner(_ scanner: DataScannerViewController, didUpdate items: [RecognizedItem], allItems: [RecognizedItem]) {
+            handle(allItems, in: scanner)
         }
         func dataScanner(_ scanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
             if !finished {finished = true; result(nil)}
@@ -373,16 +481,23 @@ private struct QRScanner: UIViewControllerRepresentable {
     }
     func makeCoordinator() -> Delegate { Delegate(result, hint: $hint) }
     func makeUIViewController(context: Context) -> DataScannerViewController {
-        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], qualityLevel: .balanced, isGuidanceEnabled: false, isHighlightingEnabled: false)
+        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
+                                                qualityLevel: .accurate,
+                                                recognizesMultipleItems: true,
+                                                isPinchToZoomEnabled: true,
+                                                isGuidanceEnabled: false,
+                                                isHighlightingEnabled: false)
         scanner.delegate = context.coordinator
         DispatchQueue.main.async {
-            guard !context.coordinator.finished else {return}
-            scanner.regionOfInterest = region
+            guard !context.coordinator.finished, !scanner.isScanning else {return}
             do { try scanner.startScanning() } catch {context.coordinator.finished = true; result(nil)}
         }
         return scanner
     }
-    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {scanner.regionOfInterest = region}
+    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {
+        guard !context.coordinator.finished, !scanner.isScanning, scanner.view.window != nil else {return}
+        try? scanner.startScanning()
+    }
     static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Delegate) {coordinator.finished = true; scanner.stopScanning()}
 }
 
@@ -410,16 +525,13 @@ private struct FinderCorners: Shape {
 private struct QRScannerScreen: View {
     let result: (String?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var sweeping = false
-    @State private var instructionsHeight: CGFloat = 160
     @State private var hint = "将 Cage 配对二维码放入框内\n在电脑「设置 → 远程连接」中生成"
     private let accent = Color(red: 0.91, green: 0.72, blue: 0.62)
+    private let sweepPeriod: TimeInterval = 2.4
     var body: some View {
         GeometryReader { geometry in
-            let footerHeight = min(instructionsHeight, geometry.size.height * 0.4)
-            let scannerHeight = geometry.size.height - footerHeight
-            let side = max(1, min(280, min(geometry.size.width - 32, scannerHeight - 16)))
-            let box = CGRect(x: (geometry.size.width - side) / 2, y: (scannerHeight - side) / 2, width: side, height: side)
+            let side = max(96, min(280, min(geometry.size.width - 56, geometry.size.height - 190)))
+            let box = CGRect(x: (geometry.size.width - side) / 2, y: 24 + max(0, (geometry.size.height - 190 - side) / 2), width: side, height: side)
             ZStack(alignment: .bottom) {
                 #if targetEnvironment(simulator)
                 Color(white: 0.15)
@@ -427,34 +539,43 @@ private struct QRScannerScreen: View {
                     .foregroundStyle(.white.opacity(0.8)).frame(width: side * 0.65, height: side * 0.65)
                     .position(x: box.midX, y: box.midY).accessibilityHidden(true)
                 #else
-                QRScanner(region: box, hint: $hint, result: result)
+                QRScanner(hint: $hint, result: result)
                 #endif
                 FinderMask(box: box).fill(Color(red: 0.08, green: 0.09, blue: 0.09).opacity(0.72), style: FillStyle(eoFill: true))
+                    .allowsHitTesting(false)
                 RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.45), lineWidth: 1)
                     .frame(width: side, height: side).position(x: box.midX, y: box.midY)
+                    .allowsHitTesting(false)
                 FinderCorners().stroke(accent, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .frame(width: side, height: side).position(x: box.midX, y: box.midY)
-                VStack(spacing: 0) {
-                    LinearGradient(colors: [accent.opacity(0), accent.opacity(0.22)], startPoint: .top, endPoint: .bottom).frame(height: 26)
-                    Capsule().fill(accent).frame(height: 2)
-                }.frame(width: max(0, side - 24))
-                    .position(x: box.midX, y: reduceMotion ? box.midY : box.minY + 24 + (sweeping ? side - 48 : 0))
-                    .animation(reduceMotion ? nil : .linear(duration: 2.4).repeatForever(autoreverses: true), value: sweeping)
-                    .accessibilityHidden(true)
-                ScrollView {
-                    VStack(spacing: 12) {
-                        Text("连接你的电脑").font(.title2.bold())
-                        Text(hint).font(.subheadline).foregroundStyle(.white.opacity(0.88)).multilineTextAlignment(.center)
-                        Text(simulatorPreviewEnabled ? "模拟器预览 · 即将打开示例环境" : "仅识别 Cage 配对码")
-                            .font(.caption).foregroundStyle(.white.opacity(0.6))
-                    }.foregroundStyle(.white).padding(.horizontal, 24).padding(.bottom, 24).accessibilityElement(children: .combine)
-                        .background(GeometryReader { content in
-                            Color.clear.onChange(of: content.size.height, initial: true) { _, height in
-                                instructionsHeight = height
-                            }
-                        })
-                }.frame(height: footerHeight).scrollBounceBehavior(.basedOnSize)
-            }.background(Color.black).onAppear {sweeping = true}
+                    .allowsHitTesting(false)
+                TimelineView(.animation(paused: reduceMotion)) { timeline in
+                    let cycle = sweepPeriod * 2
+                    let elapsed = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: cycle)
+                    let normalized = elapsed < 0 ? elapsed + cycle : elapsed
+                    let progress = reduceMotion ? 0.5 : (normalized <= sweepPeriod ? normalized / sweepPeriod : (cycle - normalized) / sweepPeriod)
+                    let travel = max(0, side - 48)
+                    ZStack(alignment: .top) {
+                        Color.clear
+                        VStack(spacing: 0) {
+                            LinearGradient(colors: [accent.opacity(0), accent.opacity(0.22)], startPoint: .top, endPoint: .bottom).frame(height: 26)
+                            Capsule().fill(accent).frame(height: 2)
+                        }.frame(width: max(0, side - 24))
+                            .offset(y: 24 + travel * progress - 26)
+                    }
+                    .frame(width: side, height: side)
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                    .position(x: box.midX, y: box.midY)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                VStack(spacing: 12) {
+                    Text("连接你的电脑").font(.title2.bold())
+                    Text(hint).font(.subheadline).foregroundStyle(.white.opacity(0.88)).multilineTextAlignment(.center)
+                    Text(simulatorPreviewEnabled ? "模拟器预览 · 即将进入示例工作台" : "仅识别 Cage 配对码")
+                        .font(.caption).foregroundStyle(.white.opacity(0.6))
+                }.foregroundStyle(.white).padding(.horizontal, 24).padding(.bottom, 24).allowsHitTesting(false).accessibilityElement(children: .combine)
+            }.background(Color.black)
                 .task {
                     #if targetEnvironment(simulator)
                     do {try await Task.sleep(for: .seconds(2))} catch {return}
@@ -467,7 +588,6 @@ private struct QRScannerScreen: View {
 }
 
 private struct ConnectionSheet: View {
-    @Environment(\.dismiss) private var dismiss
     @ObservedObject var model: ConnectionModel
     let previewConnected: () -> Void
     @State private var manual = false
@@ -482,7 +602,7 @@ private struct ConnectionSheet: View {
                     Image("PairDevices").resizable().scaledToFit().frame(maxWidth: .infinity)
                         .frame(height: 150).accessibilityHidden(true)
                     Text("连接电脑").font(.title.bold())
-                    Text("在电脑的「设置 → 远程连接」中生成配对二维码或配对码。")
+                    Text("在电脑的 Cage 设置中打开「远程连接」，生成配对二维码或复制配对码。")
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         .padding(.bottom, 10)
                     Button {
@@ -498,7 +618,7 @@ private struct ConnectionSheet: View {
                     } label: {ActionLabel(title: "扫码连接", symbol: "qrcode.viewfinder")}
                     Button {manual = true} label: {ActionLabel(title: "使用配对码", symbol: "key", primary: false)}
                     if model.hasSaved || model.hasInvitation {
-                        Button("重新连接", action: model.connect).frame(minHeight: 44).disabled(!model.canConnect)
+                        Button("重新连接", action: model.reconnectSaved).frame(minHeight: 44).disabled(!model.canConnect)
                     }
                     if !model.devices.isEmpty {
                         Divider().padding(.vertical, 8)
@@ -518,11 +638,6 @@ private struct ConnectionSheet: View {
                 }.padding(24).frame(maxWidth: 520)
                     .frame(maxWidth: .infinity)
             }.background(CageStyle.paper).buttonStyle(CageButtonStyle())
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") {dismiss()}.accessibilityLabel("关闭配对窗口")
-                    }
-                }
                 .navigationDestination(isPresented: $manual) {
                     Form {
                         Section {
@@ -533,22 +648,20 @@ private struct ConnectionSheet: View {
                                 .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.connecting)
                         }
                         if !model.status.isEmpty {Section {status}}
-                    }.navigationTitle("配对码")
+                    }.buttonStyle(.automatic).navigationTitle("配对码")
                 }
                 .sheet(item: $disconnecting) {device in
-                    ScrollView {
-                        VStack(spacing: 20) {
-                            Text("取消连接？").font(.title2.bold())
-                            Text(device.name).foregroundStyle(.secondary)
-                            Text("将断开设备连接，保留配对信息。")
-                                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                            Button("取消连接", role: .destructive) {
-                                model.disconnectDevice(device.id)
-                                disconnecting = nil
-                            }.frame(maxWidth: .infinity, minHeight: 48)
-                            Button("保留连接") {disconnecting = nil}.frame(minHeight: 44)
-                        }.padding(24).frame(maxWidth: .infinity)
-                    }.presentationDetents([.height(300), .large]).presentationDragIndicator(.visible)
+                    VStack(spacing: 20) {
+                        Text("取消连接？").font(.title2.bold())
+                        Text(device.name).foregroundStyle(.secondary)
+                        Text("将关闭这台设备的连接。已保存的配对信息会保留。")
+                            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        Button("取消连接", role: .destructive) {
+                            model.disconnectDevice(device.id)
+                            disconnecting = nil
+                        }.frame(maxWidth: .infinity, minHeight: 48)
+                        Button("保留连接") {disconnecting = nil}.frame(minHeight: 44)
+                    }.buttonStyle(.automatic).padding(24).presentationDetents([.height(300)]).presentationDragIndicator(.visible)
                 }
                 .sheet(isPresented: $scanning, onDismiss: {
                     if previewScanned {previewScanned = false; previewConnected()}
@@ -561,7 +674,7 @@ private struct ConnectionSheet: View {
                             else {model.status = "无法读取二维码，请重试或使用配对码。"}
                         }.navigationTitle("扫描电脑二维码").navigationBarTitleDisplayMode(.inline)
                         .toolbar {Button("取消") {scanning = false}}
-                    }.tint(.white)
+                    }
                 }
         }.disabled(model.connecting).interactiveDismissDisabled(model.connecting)
             .presentationDetents([.fraction(0.72), .large]).presentationDragIndicator(.visible)
@@ -616,6 +729,7 @@ private struct SettingsScreen: View {
                 DisclosureGroup("中继设置", isExpanded: $relaySettings) {
                     Toggle("使用自建中继", isOn: Binding(get: {model.relay != CMConnection.defaultRelay()},
                                                      set: {model.relay = $0 ? "" : CMConnection.defaultRelay()}))
+                        .tint(.green)
                     if model.relay != CMConnection.defaultRelay() {
                         TextField("自建 VPS 的 HTTPS 地址", text: $model.relay)
                             .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -629,14 +743,14 @@ private struct SettingsScreen: View {
                         .disabled(model.fingerprint.isEmpty)
                     Button("导入连接文件") {picking = true}
                     TextField("电脑指纹 sha256:…", text: $model.pin).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Toggle("已核对电脑指纹", isOn: $model.verified)
+                    Toggle("已核对电脑指纹", isOn: $model.verified).tint(.green)
                     Button("保存已核对的主机", action: model.saveTrust).disabled(!model.verified)
-                    if model.hasInvitation || model.hasSaved {Button("连接 Cage", action: connect).disabled(!model.canConnect)}
+                    if model.hasInvitation || model.hasSaved {Button("连接工作台", action: connect).disabled(!model.canConnect)}
                 }
                 if model.canForget {Button("忘记主机", role: .destructive) {confirmingForget = true}}
             }
             if !model.status.isEmpty {Section {Text(model.status).font(.footnote).foregroundStyle(.secondary)}}
-        }.navigationTitle("设置").disabled(model.connecting)
+        }.buttonStyle(.automatic).navigationTitle("设置").disabled(model.connecting)
             .alert("忘记主机？", isPresented: $confirmingForget) {
                 Button("取消", role: .cancel) {}
                 Button("忘记主机", role: .destructive, action: model.forget)
@@ -649,6 +763,7 @@ private struct SettingsScreen: View {
 
 @main
 struct CageMobileApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = ConnectionModel()
     @AppStorage("appearance-theme") private var theme = CageTheme.system
     @State private var showingSettings = false
@@ -667,17 +782,21 @@ struct CageMobileApp: App {
                 .navigationDestination(isPresented: $showingSettings) {
                     SettingsScreen(model: model, theme: $theme, connect: model.connect)
                 }
-            }.buttonStyle(CageButtonStyle()).tint(CageStyle.ink).preferredColorScheme(theme.scheme)
+            }.tint(CageStyle.ink).preferredColorScheme(theme.scheme)
                 .sheet(isPresented: $pairing) {
                     ConnectionSheet(model: model, previewConnected: {
                         pairing = false; showingSettings = false; model.startPreview()
-                    }).buttonStyle(CageButtonStyle()).tint(CageStyle.ink).preferredColorScheme(theme.scheme)
+                    }).tint(CageStyle.ink).preferredColorScheme(theme.scheme)
                 }
                 .onChange(of: model.showingWorkspace) { _, connected in
                     if connected {pairing = false; showingSettings = false}
                 }
                 .onChange(of: model.relay) {model.verified = false}
                 .onChange(of: model.pin) {model.verified = false}
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .background {model.handleBackground()}
+                    else if phase == .active {model.handleForeground()}
+                }
         }
     }
     private var home: some View {

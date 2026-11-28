@@ -98,8 +98,10 @@ export function AppearanceProvider({ children, connected = true }) {
       appearance.pointerCursors ? "pointer" : "default",
     );
     root.dataset.theme = variant;
+    root.dataset.preset = theme.preset || "custom";
     root.dataset.translucent = String(!theme.opaqueWindows);
     root.dataset.fontSmoothing = String(appearance.fontSmoothing);
+    root.dataset.blurStatusNetwork = String(appearance.blurStatusNetwork);
     root.dataset.reducedMotion = String(
       appearance.reducedMotion === "on" ||
         (appearance.reducedMotion === "system" && systemReduced),
@@ -111,11 +113,29 @@ export function AppearanceProvider({ children, connected = true }) {
         variant,
         background: variables["--sidebar"],
         foreground: variables["--sidebar-ink"],
+        menuBackground: variables["--chrome"],
+        menuForeground: variables["--ink"],
+        muted: variables["--muted"],
+        border: variables["--line"],
+        hover: variables["--hover"],
+        selected: variables["--selected"],
+        danger: variables["--danger"],
         translucent: !theme.opaqueWindows,
       }).catch(() =>
         setError("界面外观已更新。重新打开 Cage 以同步窗口外观。"),
       );
   }, [appearance, variant, systemReduced]);
+  useEffect(() => {
+    if (loading || !appearance.syncGuestTheme) return;
+    let cancelled = false;
+    queue.current.catch(() => {}).then(() => {
+      if (!cancelled && current.current.syncGuestTheme)
+        api("/appearance/guest-theme", { variant }).catch(() => {});
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, appearance.syncGuestTheme, variant]);
   const update = (next) => {
     next = normalizeAppearance(
       typeof next === "function" ? next(current.current) : next,

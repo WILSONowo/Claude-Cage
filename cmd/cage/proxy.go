@@ -3,12 +3,31 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/guestos"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
 	"os"
 	"path/filepath"
 )
+
+var (
+	checkProxyInterfaceBinding = managedproxy.CheckInterfaceBinding
+	probeProxyExitIP           = cage.ProbeExitIP
+)
+
+func checkProxyTransport(ctx context.Context, profile string, cfg cage.Config) error {
+	configPath := filepath.Join(managedproxy.Dir(profile), "config.yaml")
+	if err := checkProxyInterfaceBinding(ctx, configPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		var stale *managedproxy.StaleInterfaceError
+		if errors.As(err, &stale) {
+			return fmt.Errorf("%w（可运行 cage proxy-start 重新绑定）", err)
+		}
+		return err
+	}
+	_, err := probeProxyExitIP(ctx, cfg)
+	return err
+}
 
 func proxyCommand(command, profile string, cfg cage.Config) error {
 	if command == "proxy-stop" {
@@ -18,6 +37,14 @@ func proxyCommand(command, profile string, cfg cage.Config) error {
 		return managedproxy.Stop(profile)
 	}
 	p, err := managedproxy.Applied(profile, cfg.ProxyURL, cfg.ProxyRevision)
+	if errors.Is(err, managedproxy.ErrLocalProxyNode) {
+		closeErr := closeManagedGates(profile)
+		_, runtimeErr := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(profile), "config.yaml"))
+		if errors.Is(runtimeErr, managedproxy.ErrLocalProxyNode) {
+			return errors.Join(err, closeErr, managedproxy.Stop(profile))
+		}
+		return errors.Join(err, closeErr)
+	}
 	if err != nil {
 		return err
 	}
@@ -83,12 +110,5 @@ func managedGateFiles(profile string) ([]string, error) {
 	files, _ := filepath.Glob(filepath.Join(profile, "state", "lima", "*", "cage-gate.json"))
 	containers, _ := filepath.Glob(filepath.Join(profile, "state", "container", "*", "cage-gate.json"))
 	files = append(files, containers...)
-	binding, err := guestos.LoadWindowsProfile(profile)
-	if err != nil {
-		return nil, err
-	}
-	if binding != nil {
-		files = append(files, filepath.Join(binding.InstanceDirectory, "cage-gate.json"))
-	}
 	return files, nil
 }

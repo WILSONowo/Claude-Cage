@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { BrowserUploads } from "./browser-uploads";
 import { ProjectDialog } from "./project-dialog";
-import { api } from "./api";
+import { api, nativeAvailable } from "./api";
 import { SafetyMessage } from "./safety-message";
 import { RemoteView } from "./views";
 import { useWindowVisibility } from "./window-visibility";
@@ -142,11 +142,14 @@ export function ClaudeDesktop({
   onDetails,
   onCheckEnvironment,
   onOpeningChange,
+  refreshSignal = 0,
+  onRunningChange,
   onExpand,
   sidebarCollapsed,
 }) {
   const [closedChooser, setClosedChooser] = useState("");
-  const directoryRequest = uploads.find((item) => item.directory && item.id !== closedChooser);
+  const defaultUploads = uploads.filter(item => !item.desktop || item.desktop === "default");
+  const directoryRequest = defaultUploads.find((item) => item.directory && item.id !== closedChooser);
   const automatic = status.guest_system?.startsWith("windows");
   const [zoom, setZoom] = useDesktopZoom(automatic);
   const windowVisible = useWindowVisibility();
@@ -167,6 +170,7 @@ export function ClaudeDesktop({
   const failedInstall = useRef(null);
   const statusRequest = useRef(null);
   const statusRevision = useRef(0);
+  const lastRunning = useRef(null);
   const ownJob = status.job?.kind?.startsWith("claude-desktop-");
   const busy = submitting || Boolean(status.job?.running) || Boolean(jobID);
   const refresh = async (valid = () => true) => {
@@ -192,6 +196,18 @@ export function ClaudeDesktop({
       if (statusRequest.current === request) statusRequest.current = null;
     }
   };
+  useEffect(() => {
+    if (!desktop) return;
+    const running = Boolean(desktop.running);
+    if (lastRunning.current !== running) {
+      lastRunning.current = running;
+      onRunningChange?.(running);
+    }
+  }, [desktop, onRunningChange]);
+  useEffect(() => {
+    if (!refreshSignal || !status.vm_running) return;
+    void refresh();
+  }, [refreshSignal, status.vm_running]);
   const run = async (action, checkEnvironment = false, activate = false) => {
     if (pendingAction.current || (!checkEnvironment && status.job?.running)) return;
     pendingAction.current = true;
@@ -291,9 +307,15 @@ export function ClaudeDesktop({
   const canInstall = desktop?.installed === false && !automatic;
   const canOpen = !status.vm_running || !desktop || desktop.installed;
   if (!visible) return null;
+  if (launchStage && !desktop?.running) return <section className="welcome" aria-live="polite">
+    <div className="welcome-content"><h1>{launchStage === "check" ? "正在启动环境" : "正在打开 Claude Desktop"}</h1>
+      <p className="welcome-subtitle">{status.job?.running && status.job.message}</p>
+      <button className="text-button" onClick={onDetails}>查看操作详情</button>
+    </div>
+  </section>;
   return (
     <section className="claude-desktop-view" aria-label="Claude Desktop">
-      <BrowserUploads requests={uploads} onStatus={onStatus} />
+      {!nativeAvailable() && <BrowserUploads requests={defaultUploads} onStatus={onStatus} />}
       {directoryRequest && <ProjectDialog
         key={directoryRequest.id}
         status={status}

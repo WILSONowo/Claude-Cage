@@ -387,9 +387,14 @@ func waitHostAgentStart(ctx context.Context, haPIDPath, haStderrPath string) err
 }
 
 func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdoutPath, haStderrPath string, begin time.Time, showProgress bool) error {
-	progress := make(chan struct{}, 1)
-	ctx, cancel := hostAgentWatchContext(ctx, inst, progress)
-	defer cancel()
+	ctx, touch, idleExpired, stop := hostAgentWatchContext(ctx, inst)
+	defer stop()
+	// With an idle timeout, boot progress (including each cloud-init output
+	// line in progress mode) postpones the deadline: a boot that keeps making
+	// progress is not cut off, a stalled one still fails. Periodic events, such
+	// as port forwarding, repeat the last status and are not progress.
+	var lastProgress string
+	var lastCloudInit *hostagentevents.CloudInitProgress
 
 	var (
 		printedSSHLocalPort  bool
@@ -398,14 +403,10 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
 		err                  error
 	)
 
-	var lastProgress string
 	onEvent := func(ev hostagentevents.Event) bool {
-		if state := bootProgress(ev.Status); state != lastProgress {
-			lastProgress = state
-			select {
-			case progress <- struct{}{}:
-			default:
-			}
+		if progress := bootProgress(ev.Status); progress != lastProgress {
+			lastProgress = progress
+			touch(true)
 		}
 		if !printedSSHLocalPort && ev.Status.SSHLocalPort != 0 {
 			logrus.Infof("SSH Local Port: %d", ev.Status.SSHLocalPort)
@@ -415,8 +416,11 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
 			inst.SSHLocalPort = ev.Status.SSHLocalPort
 		}
 
-		if showProgress && ev.Status.CloudInitProgress != nil {
+		// Every event repeats the last cloud-init progress (see bootProgress),
+		// so print it only when it changes, and "done" only once.
+		if showProgress && ev.Status.CloudInitProgress != nil && (lastCloudInit == nil || *ev.Status.CloudInitProgress != *lastCloudInit) {
 			progress := ev.Status.CloudInitProgress
+			lastCloudInit = progress
 			if progress.Active && progress.LogLine == "" {
 				logrus.Infof("Cloud-init provisioning started...")
 			}
@@ -425,7 +429,7 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
 				logrus.Infof("[cloud-init] %s", progress.LogLine)
 			}
 
-			if progress.Completed {
+			if progress.Completed && !cloudInitCompleted {
 				cloudInitCompleted = true
 				logrus.Infof("Cloud-init progress monitoring done.")
 			}
@@ -475,16 +479,21 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
 		return err
 	}
 
-	if _, provisioning := ctx.Value(baseProvisioningKey{}).(baseProvisioningWatch); provisioning && ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
 	if !receivedRunningEvent {
+		if idleExpired() {
+			return fmt.Errorf("did not receive an event with the `running` status: no boot progress for %v", watchHostAgentIdleTimeout(ctx))
+		}
 		return errors.New("did not receive an event with the `running` status")
 	}
-
+	// Watch also returns when a deadline ends the wait for cloud-init. The VM
+	// runs, but its provisioning is not known to be complete.
 	if showProgress && !cloudInitCompleted {
+		if idleExpired() {
+			return fmt.Errorf("cloud-init did not report completion: no boot progress for %v (hint: see %#q)", watchHostAgentIdleTimeout(ctx), haStderrPath)
+		}
 		return fmt.Errorf("cloud-init did not report completion (hint: see %#q)", haStderrPath)
 	}
+
 	return nil
 }
 
@@ -493,6 +502,43 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
 // in port forwarding or vsock repeats the previous progress.
 func bootProgress(status hostagentevents.Status) string {
 	return fmt.Sprintf("%v|%v|%v|%q|%d|%+v", status.Running, status.Degraded, status.Exiting, status.Errors, status.SSHLocalPort, status.CloudInitProgress)
+}
+
+// withIdleDeadline cancels ctx after idle passes without touch(true).
+// touch(false) stops the timer. An idle of zero disables the deadline.
+func withIdleDeadline(ctx context.Context, idle time.Duration) (context.Context, func(bool), func() bool) {
+	if idle <= 0 {
+		return ctx, func(bool) {}, func() bool { return false }
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	errIdle := fmt.Errorf("no hostagent progress for %s: %w", idle, context.DeadlineExceeded)
+	timer := time.AfterFunc(idle, func() { cancel(errIdle) })
+	touch := func(alive bool) {
+		if alive {
+			timer.Reset(idle)
+			return
+		}
+		timer.Stop()
+		cancel(nil)
+	}
+	return ctx, touch, func() bool { return errors.Is(context.Cause(ctx), errIdle) }
+}
+
+// A defined type, not an alias of struct{}: watchHostAgentEventsTimeoutKey
+// and launchingShellKey are aliases of struct{}, and an alias here would make
+// the idle timeout replace the overall one stored under the same key.
+type watchHostAgentIdleTimeoutKey struct{}
+
+// WithWatchHostAgentIdleTimeout makes watchHostAgentEvents fail only after
+// idle passes without any hostagent event, within the overall timeout set by
+// WithWatchHostAgentTimeout.
+func WithWatchHostAgentIdleTimeout(ctx context.Context, idle time.Duration) context.Context {
+	return context.WithValue(ctx, watchHostAgentIdleTimeoutKey{}, idle)
+}
+
+func watchHostAgentIdleTimeout(ctx context.Context) time.Duration {
+	idle, _ := ctx.Value(watchHostAgentIdleTimeoutKey{}).(time.Duration)
+	return idle
 }
 
 type watchHostAgentEventsTimeoutKey = struct{}

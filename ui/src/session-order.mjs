@@ -9,6 +9,15 @@ export function unassignedTerminalTabs(tabs, projects, projectGroups = []) {
   return tabs.filter(tab => tab.kind === "terminal" && !folders.has(tab.workspace));
 }
 
+export const SESSION_PREVIEW_LIMIT = 5;
+
+// A collapsed project shows its first rows, plus the open one wherever it sits:
+// a finished turn drops its row back to its first-seen place, and the terminal
+// a notification opened must still be findable in its project.
+export function previewSessionRows(rows, active, showAll, limit = SESSION_PREVIEW_LIMIT) {
+  return showAll ? rows : rows.filter((row, index) => index < limit || (active && row.id === active));
+}
+
 export function projectSessionRows(tabs, sessions, saved, manualOrder, baseline) {
   const bySession = new Map();
   for (const session of sessions) if (!bySession.has(session.id)) bySession.set(session.id, session);
@@ -26,7 +35,8 @@ export function projectSessionRows(tabs, sessions, saved, manualOrder, baseline)
     const session = bySession.get(tab.cli_session_id);
     return { ...tab, claudeAccountNumber: session?.account_id ? session.claudeAccountNumber : tab.claudeAccountNumber,
       sessionActive: Boolean(session?.active),
-      sessionRunningElsewhere: Boolean(tab.historySession && session?.running),
+      sessionPaused: Boolean(session?.paused),
+      sessionRunningElsewhere: Boolean(tab.historySession && session?.running && !session.paused),
       sessionClaudeDesktop: Boolean(tab.historySession && session?.running && session?.claude_desktop),
       sessionPinned: Boolean(session ? session.pinned : saved[tab.id]?.pinned) };
   });
